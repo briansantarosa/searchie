@@ -10,7 +10,10 @@ subprocess used by /chat. Run from the searchie root:
 
 import asyncio
 import os
+import pathlib
+import shutil
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -91,10 +94,9 @@ class TestTokenBucketRateLimiter(unittest.TestCase):
 class TestSearchieTimeoutEnvVar(unittest.TestCase):
     """SEARCHIE_TIMEOUT env var (B4)."""
 
-    def test_default_timeout_is_600(self):
-        # The constant was set at module import time. The test environment
-        # doesn't set SEARCHIE_TIMEOUT, so the default (600) is in effect.
-        self.assertEqual(server.SEARCHIE_TIMEOUT, 600)
+    def test_default_timeout_is_1200(self):
+        # The default and the house .env value are both 1200 seconds.
+        self.assertEqual(server.SEARCHIE_TIMEOUT, 1200)
 
     def test_search_era_response_has_elapsed_seconds_field(self):
         from pydantic import BaseModel
@@ -374,6 +376,462 @@ class TestQueryCache(unittest.TestCase):
                     self.assertNotIn("cached", meta)
         finally:
             server.SEARCHIE_CACHE_TTL = original_ttl
+
+
+# --- Chunk 4: deep research mode tests (deepplan.md) ------------------------
+
+
+class TestDeepResearchMode(unittest.TestCase):
+    """mode="deep" routes to the DeepResearchController and maps its result
+    into the (backward-compatible) SearchieResponse shape."""
+
+    def setUp(self):
+        server._rate_limiter._buckets.clear()  # fresh burst budget per test
+
+    DEEP_RESULT = {
+        "topic": "deep question",
+        "report": {
+            "title": "Deep Report",
+            "summary": "Two facts found.",
+            "report_markdown": "# Deep Report\nfact one [1]. fact two [2].",
+            "open_gaps": ["gap one"],
+            "sources": ["https://src.test/1", "https://src.test/2"],
+        },
+        "stop_reason": "reflector judged research sufficient: covered",
+        "rounds_used": 2,
+        "progress": {"round": 2, "facts": 2, "sources": 2},
+        "state": {
+            "facts": [{"text": "fact one"}, {"text": "fact two"}],
+            "contradictions": ["numbers differ"],
+            "engine_calls": {"tavily": 3},
+        },
+    }
+
+    def test_chat_request_accepts_deep_mode(self):
+        req = server.ChatRequest(sender="deep-test-sender", query="q", mode="deep")
+        self.assertEqual(req.mode, "deep")
+
+    def test_deep_response_mapping(self):
+        resp = server._deep_research_response(self.DEEP_RESULT, 12.34)
+        # Backward-compatible fields
+        self.assertEqual(resp.mode, "research")
+        self.assertEqual(resp.consolidated_facts, ["fact one", "fact two"])
+        self.assertEqual(resp.contradictions_or_anomalies, ["numbers differ"])
+        self.assertEqual(resp.critical_links, ["https://src.test/1", "https://src.test/2"])
+        # Deep fields
+        self.assertEqual(resp.report_title, "Deep Report")
+        self.assertEqual(resp.summary, "Two facts found.")
+        self.assertIn("fact one [1]", resp.report_markdown)
+        self.assertEqual(resp.open_gaps, ["gap one"])
+        self.assertEqual(resp.sources, ["https://src.test/1", "https://src.test/2"])
+        self.assertEqual(resp.rounds_used, 2)
+        self.assertIn("sufficient", resp.stop_reason)
+        self.assertTrue(resp.meta["deep"])
+        self.assertEqual(resp.meta["progress"], {"round": 2, "facts": 2, "sources": 2})
+        self.assertEqual(resp.elapsed_seconds, 12.34)
+
+    def test_deep_response_mapping_empty_state(self):
+        resp = server._deep_research_response({"report": {}, "state": {}}, 1.0)
+        self.assertEqual(resp.consolidated_facts, [])
+        self.assertEqual(resp.sources, [])
+        self.assertIsNone(resp.rounds_used)
+
+    def test_sanitize_preserves_deep_keys_round_trip(self):
+        # The cache stores response_obj.model_dump(); the cache-get path
+        # re-sanitizes. Deep fields must survive that round-trip.
+        resp = server._deep_research_response(self.DEEP_RESULT, 1.0)
+        payload = resp.model_dump(exclude={"elapsed_seconds"})
+        cleaned = server.searchie_utils.sanitize_response_keys(payload)
+        self.assertEqual(cleaned["report_markdown"], payload["report_markdown"])
+        self.assertEqual(cleaned["sources"], payload["sources"])
+        self.assertEqual(cleaned["rounds_used"], payload["rounds_used"])
+        self.assertEqual(cleaned["stop_reason"], payload["stop_reason"])
+        self.assertEqual(cleaned["summary"], payload["summary"])
+        self.assertEqual(cleaned["open_gaps"], payload["open_gaps"])
+        self.assertEqual(cleaned["report_title"], payload["report_title"])
+
+    def test_deep_mode_via_chat_endpoint(self):
+        """End-to-end: mode="deep" calls the controller, not run_research."""
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+
+        calls = {}
+
+        class FakeController:
+            def __init__(self, agent, topic, config=None, run_id=None):
+                calls["topic"] = topic
+                calls["config"] = config
+
+            async def run(self):
+                return dict(self.DEEP_RESULT_TEMPLATE)
+
+        FakeController.DEEP_RESULT_TEMPLATE = self.DEEP_RESULT
+
+        import asyncio
+        asyncio.run(server._cache_clear())
+
+        with TestClient(server.app) as client, patch.object(
+            server, "DeepResearchController", FakeController
+        ):
+            r = client.post(
+                "/chat",
+                json={"sender": "deep-test-sender", "query": "deep question", "mode": "deep"},
+            )
+            self.assertEqual(r.status_code, 200, f"Got {r.status_code}: {r.text[:300]}")
+            body = r.json()
+            self.assertEqual(body["report_markdown"], "# Deep Report\nfact one [1]. fact two [2].")
+            self.assertEqual(body["rounds_used"], 2)
+            self.assertTrue(body["meta"]["deep"])
+            self.assertEqual(body["consolidated_facts"], ["fact one", "fact two"])
+            self.assertEqual(calls["topic"], "deep question")
+
+    def test_deep_mode_cache_key_is_isolated(self):
+        """A cached research result for the same query must NOT be served to
+        a deep-mode request (different artifact, different cache key)."""
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+
+        class FakeController:
+            def __init__(self, agent, topic, config=None, run_id=None):
+                pass
+
+            async def run(self):
+                return dict(self.DEEP_RESULT_TEMPLATE)
+
+        FakeController.DEEP_RESULT_TEMPLATE = self.DEEP_RESULT
+
+        async def _setup():
+            await server._cache_clear()
+            await server._cache_put(
+                "deep-test-sender|deep question",
+                {"consolidated_facts": ["stale research fact"]},
+            )
+        import asyncio
+        asyncio.run(_setup())
+
+        with TestClient(server.app) as client, patch.object(
+            server, "DeepResearchController", FakeController
+        ):
+            r = client.post(
+                "/chat",
+                json={"sender": "deep-test-sender", "query": "deep question", "mode": "deep"},
+            )
+            self.assertEqual(r.status_code, 200, f"Got {r.status_code}: {r.text[:300]}")
+            body = r.json()
+            # NOT the stale research cache entry:
+            self.assertNotIn("stale research fact", str(body["consolidated_facts"]))
+            self.assertTrue(body["meta"]["deep"], f"Expected deep meta, got: {body.get('meta')}")
+
+
+# --- Chunk 5: async deep-research job tests (deepplan.md) -------------------
+
+
+class TestDeepResearchJobs(unittest.TestCase):
+    """POST /research job lifecycle: create -> poll -> done/error, registry
+    cleanup, and stop-reason normalization."""
+
+    def setUp(self):
+        server._deep_jobs.clear()
+        server._last_deep_jobs_cleanup = 0.0
+        server._rate_limiter._buckets.clear()  # fresh burst budget per test
+
+    def tearDown(self):
+        server._deep_jobs.clear()
+        server._last_deep_jobs_cleanup = 0.0
+
+    DEEP_RESULT = {
+        "topic": "job query",
+        "report": {
+            "title": "Job Report",
+            "summary": "s",
+            "report_markdown": "# Job Report\nfact [1]",
+            "open_gaps": [],
+            "sources": ["https://src.test/1"],
+        },
+        "stop_reason": "reflector judged research sufficient: covered",
+        "rounds_used": 3,
+        "progress": {"round": 3, "facts": 2, "sources": 1},
+        "state": {"facts": [{"text": "f1"}, {"text": "f2"}], "contradictions": [], "engine_calls": {}},
+    }
+
+    def _make_fake_controller(self, progress_snapshots=None, exc=None):
+        from unittest.mock import patch
+
+        class FakeController:
+            def __init__(self, agent, topic, config=None, run_id=None):
+                self.topic = topic
+                self.progress_callback = None
+
+            async def run(self):
+                if progress_snapshots:
+                    for snap in progress_snapshots:
+                        if self.progress_callback:
+                            self.progress_callback(snap)
+                if exc is not None:
+                    raise exc
+                return dict(self.TEMPLATE)
+
+        FakeController.TEMPLATE = self.DEEP_RESULT
+        return FakeController
+
+    def test_normalize_stop_reason(self):
+        cases = {
+            "reflector judged research sufficient: covered": "sufficient",
+            "max_rounds (5) reached": "max_rounds",
+            "max_seconds (900s) elapsed": "max_seconds",
+            "max_llm_calls (40) reached": "max_llm_calls",
+            "max_urls (30) reached": "max_urls",
+            "2 consecutive rounds without new facts": "no_new_facts",
+            "no new queries to issue": "no_new_queries",
+            "weird unknown": "other",
+            None: "other",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(server._normalize_stop_reason(raw), expected, raw)
+
+    def test_jobs_cleanup_ttl_and_cap(self):
+        import time as _time
+        old = time.time() - 7200
+        server._deep_jobs["old"] = {"job_id": "old", "finished_at": old, "status": "done"}
+        server._deep_jobs["fresh"] = {"job_id": "fresh", "finished_at": time.time(), "status": "done"}
+        server._deep_jobs["running"] = {"job_id": "running", "finished_at": None, "status": "running"}
+        # Force the interval gate open.
+        server._last_deep_jobs_cleanup = 0.0
+        removed = asyncio.run(server._deep_jobs_cleanup())
+        self.assertGreaterEqual(removed, 1)
+        self.assertNotIn("old", server._deep_jobs)
+        self.assertIn("fresh", server._deep_jobs)
+        self.assertIn("running", server._deep_jobs)  # running jobs never evicted
+
+    def test_jobs_cleanup_cap_evicts_oldest_finished(self):
+        server.SEARCHIE_DEEP_JOB_MAX  # touch to ensure attr exists
+        original_max = server.SEARCHIE_DEEP_JOB_MAX
+        try:
+            server.SEARCHIE_DEEP_JOB_MAX = 2
+            for i in range(4):
+                server._deep_jobs[f"j{i}"] = {
+                    "job_id": f"j{i}", "finished_at": time.time() - (100 - i), "status": "done",
+                }
+            server._last_deep_jobs_cleanup = 0.0
+            asyncio.run(server._deep_jobs_cleanup())
+            self.assertEqual(len(server._deep_jobs), 2)
+            # Oldest two evicted.
+            self.assertNotIn("j0", server._deep_jobs)
+            self.assertNotIn("j1", server._deep_jobs)
+            self.assertIn("j2", server._deep_jobs)
+            self.assertIn("j3", server._deep_jobs)
+        finally:
+            server.SEARCHIE_DEEP_JOB_MAX = original_max
+
+    def test_job_lifecycle_end_to_end(self):
+        from fastapi.testclient import TestClient
+        snapshots = [
+            {"round": 1, "facts": 1, "sources": 1, "done": False},
+            {"round": 2, "facts": 2, "sources": 1, "done": False},
+        ]
+        fake = self._make_fake_controller(progress_snapshots=snapshots)
+        with TestClient(server.app) as client, patch.object(server, "DeepResearchController", fake):
+            r = client.post("/research", json={"sender": "deep-test-sender", "query": "job query", "mode": "deep"})
+            self.assertEqual(r.status_code, 200, f"Got {r.status_code}: {r.text[:300]}")
+            created = r.json()
+            job_id = created["job_id"]
+            self.assertEqual(created["poll"], f"/research/{job_id}")
+
+            # Poll to completion (fake finishes fast; loop guards races).
+            deadline = time.time() + 10
+            status = None
+            while time.time() < deadline:
+                g = client.get(f"/research/{job_id}")
+                self.assertEqual(g.status_code, 200)
+                status = g.json()
+                if status["status"] in ("done", "error"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status["status"], "done", status)
+            self.assertEqual(status["query"], "job query")
+            self.assertIsNotNone(status["finished_at"])
+            result = status["result"]
+            self.assertEqual(result["report_markdown"], "# Job Report\nfact [1]")
+            self.assertEqual(result["rounds_used"], 3)
+            self.assertTrue(result["meta"]["deep"])
+            # Progress snapshots from the callback were recorded.
+            self.assertEqual(status["progress"], {"round": 2, "facts": 2, "sources": 1, "done": False})
+
+    def test_job_error_lands_in_record(self):
+        from fastapi.testclient import TestClient
+        fake = self._make_fake_controller(exc=RuntimeError("engine exploded"))
+        with TestClient(server.app) as client, patch.object(server, "DeepResearchController", fake):
+            r = client.post("/research", json={"sender": "deep-test-sender", "query": "doomed query", "mode": "deep"})
+            self.assertEqual(r.status_code, 200)
+            job_id = r.json()["job_id"]
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                g = client.get(f"/research/{job_id}")
+                status = g.json()
+                if status["status"] in ("done", "error"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status["status"], "error")
+            self.assertIn("RuntimeError: engine exploded", status["error"])
+            self.assertIsNone(status["result"])
+
+    def test_unknown_job_404(self):
+        from fastapi.testclient import TestClient
+        with TestClient(server.app) as client:
+            g = client.get("/research/nonexistent00")
+            self.assertEqual(g.status_code, 404)
+
+    def test_blank_query_rejected(self):
+        from fastapi.testclient import TestClient
+        with TestClient(server.app) as client:
+            r = client.post("/research", json={"sender": "deep-test-sender", "query": "   ", "mode": "deep"})
+            self.assertEqual(r.status_code, 400)
+
+
+    def test_job_result_cached_and_repeat_served_instantly(self):
+        """After a job completes, its result is in the deep result cache; a
+        repeat POST /research returns an instantly-done job without running
+        the controller again."""
+        from fastapi.testclient import TestClient
+
+        instantiations = {"n": 0}
+
+        class CountingController:
+            def __init__(self, agent, topic, config=None, run_id=None):
+                instantiations["n"] += 1
+                self.progress_callback = None
+
+            async def run(self):
+                return dict(self.TEMPLATE)
+
+        CountingController.TEMPLATE = self.DEEP_RESULT
+
+        async def _clear():
+            await server._cache_clear()
+        asyncio.run(_clear())
+
+        with TestClient(server.app) as client, patch.object(server, "DeepResearchController", CountingController):
+            r = client.post("/research", json={"sender": "deep-test-sender", "query": "cache me", "mode": "deep"})
+            job_id = r.json()["job_id"]
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                status = client.get(f"/research/{job_id}").json()
+                if status["status"] in ("done", "error"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status["status"], "done")
+            self.assertEqual(instantiations["n"], 1)
+
+            # Result landed in the deep result cache.
+            cached = asyncio.run(server._cache_get("deep-test-sender|cache me|deep"))
+            self.assertIsNotNone(cached, "deep result should be cached")
+
+            # Repeat POST: instantly done, controller NOT instantiated again.
+            r2 = client.post("/research", json={"sender": "deep-test-sender", "query": "cache me", "mode": "deep"})
+            self.assertEqual(r2.status_code, 200)
+            created = r2.json()
+            self.assertEqual(created["status"], "done")
+            got = client.get(f"/research/{created['job_id']}").json()
+            self.assertEqual(got["status"], "done")
+            self.assertEqual(got["result"]["report_markdown"], "# Job Report\nfact [1]")
+            self.assertTrue(got["result"]["meta"]["cached"])
+            self.assertEqual(instantiations["n"], 1, "controller must not re-run for cache hits")
+
+    def test_resume_unknown_run_rejected(self):
+        from fastapi.testclient import TestClient
+        with TestClient(server.app) as client:
+            r = client.post("/research", json={"sender": "deep-test-sender", "query": "q", "mode": "deep", "resume": "no-such-run"})
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("No persisted run snapshot", r.json()["detail"])
+
+    def test_resume_path_traversal_rejected(self):
+        from fastapi.testclient import TestClient
+        with TestClient(server.app) as client:
+            for bad in ("../etc", "a/b", "a\\b", ".."):
+                r = client.post("/research", json={"sender": "deep-test-sender", "query": "q", "mode": "deep", "resume": bad})
+                self.assertEqual(r.status_code, 400, bad)
+
+    def test_resume_completed_run_serves_report(self):
+        """Resuming a finished snapshot returns the report without running
+        the controller."""
+        import json as _json
+        import tempfile
+        from fastapi.testclient import TestClient
+
+        tmpdir = tempfile.mkdtemp(prefix="deep_resume_")
+        original_dir = server.DEEP_RUN_DIR
+        server.DEEP_RUN_DIR = pathlib.Path(tmpdir)
+        try:
+            snapshot = {
+                "run_id": "finished1",
+                "saved_at": time.time(),
+                "state": {
+                    "topic": "resume topic",
+                    "round": 2,
+                    "facts": [{"text": "kept fact", "citations": [1], "round": 1, "corroboration": 1}],
+                    "contradictions": [],
+                    "visited_urls": [], "issued_queries": [], "url_index": ["https://src.test/1"],
+                    "open_questions": [], "rounds_without_new_facts": 0,
+                    "llm_calls": 5, "engine_calls": {}, "urls_scraped": 1,
+                    "stop_reason": "max_rounds (2) reached",
+                    "report": {"title": "Resumed Report", "summary": "s",
+                               "report_markdown": "# Resumed Report", "open_gaps": [],
+                               "sources": ["https://src.test/1"]},
+                },
+            }
+            (pathlib.Path(tmpdir) / "finished1.json").write_text(_json.dumps(snapshot))
+
+            instantiations = {"n": 0}
+
+            class ShouldNotRun:
+                def __init__(self, *a, **k):
+                    instantiations["n"] += 1
+
+                @classmethod
+                def from_saved(cls, agent, path, config=None):
+                    # Emulate the real idempotent-resume behavior: load the
+                    # snapshot, and run() returns the stored report as-is.
+                    data = _json.loads(open(path).read())
+                    fake = object.__new__(cls)  # bypass __init__ counter
+                    fake._state = data["state"]
+                    fake._run_id = data.get("run_id")
+                    return fake
+
+                async def run(self):
+                    state = self._state
+                    return {
+                        "topic": state.get("topic"),
+                        "report": state.get("report") or {},
+                        "stop_reason": state.get("stop_reason"),
+                        "rounds_used": state.get("round", 0),
+                        "progress": {"round": state.get("round", 0),
+                                     "facts": len(state.get("facts", []))},
+                        "state": state,
+                        "run_id": self._run_id,
+                        "persisted_path": None,
+                    }
+
+            with TestClient(server.app) as client, patch.object(server, "DeepResearchController", ShouldNotRun):
+                r = client.post("/research", json={
+                    "sender": "deep-test-sender", "query": "resume topic", "mode": "deep",
+                    "resume": "finished1",
+                })
+                self.assertEqual(r.status_code, 200, r.text[:300])
+                job_id = r.json()["job_id"]
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    status = client.get(f"/research/{job_id}").json()
+                    if status["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(status["status"], "done", status)
+                if status["status"] == "error":
+                    self.fail(f"job error: {status.get('error')}")
+                self.assertEqual(status["result"]["report_title"], "Resumed Report")
+                self.assertEqual(instantiations["n"], 0)
+        finally:
+            server.DEEP_RUN_DIR = original_dir
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # --- Phase 1: Research admission control tests -----------------------------

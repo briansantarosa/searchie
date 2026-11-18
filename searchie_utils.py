@@ -73,6 +73,15 @@ _CANONICAL_KEYS = (
     "elapsed_seconds",
     "meta",
     "facts_with_citations",
+    # Deep research mode fields (deepplan.md Chunk 4). Kept in the canonical
+    # set so deep results survive the cache store/get sanitize round-trip.
+    "report_title",
+    "summary",
+    "report_markdown",
+    "open_gaps",
+    "sources",
+    "rounds_used",
+    "stop_reason",
 )
 
 # Pre-compile the normalizer: lowercase, alphanumeric only.

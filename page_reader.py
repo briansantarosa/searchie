@@ -1,6 +1,8 @@
 """Direct URL routing, validation and caching over the existing scraper registry.
 
-Obscura renders locally first; Jina is the hosted fallback. No search or LLM.
+Obscura renders locally first; Jina is the hosted fallback; archive.today and
+the Wayback Machine provide archived copies (with an SPN2 on-demand capture
+rescue in read mode) for bot-walled pages. No search or LLM.
 The browser's own network guards protect its redirects/subrequests, not the
 initial DNS preflight alone. This is not an OS-level browser sandbox.
 """

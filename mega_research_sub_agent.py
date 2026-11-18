@@ -4,6 +4,9 @@ import json
 import re
 import argparse
 import asyncio
+import time
+from pathlib import Path
+from urllib.parse import quote
 import aiohttp
 import wikipediaapi
 import logging
@@ -28,6 +31,14 @@ logger = logging.getLogger("MegaResearchSubAgent")
 
 # Shared utilities (robust JSON extraction from LLM output)
 import searchie_utils  # noqa: E402
+
+# Load .env (if present) so standalone CLI runs pick up the same config as
+# the server. Real environment variables always win: no override.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:  # pragma: no cover
+    pass
 from scraper_output import (
     bounded_process_output, public_browser_env, read_bounded, stop_process_group,
 )
@@ -49,6 +60,53 @@ EXA_KEY = os.environ.get("EXA_API_KEY", "")
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", os.path.expanduser("~/searchie/.bin/obscura"))
 OBSCURA_STEALTH = os.environ.get("OBSCURA_STEALTH", "0").lower() in ("1", "true", "yes")
 OBSCURA_TIMEOUT = int(os.environ.get("OBSCURA_TIMEOUT", "20"))
+
+# Wayback Machine last-resort scraper. Runs after Obscura and Jina in the
+# SCRAPERS chain, so it only fires for pages both live-page scrapers could
+# not read (bot-walled domains like Reuters). Disable entirely with
+# SEARCHIE_ALLOW_WAYBACK=0. CDX timeout is generous because web.archive.org
+# can be slow under load.
+WAYBACK_ENABLED = os.environ.get("SEARCHIE_ALLOW_WAYBACK", "1").lower() in ("1", "true", "yes")
+WAYBACK_TIMEOUT = int(os.environ.get("WAYBACK_TIMEOUT", "25"))
+WAYBACK_CDX_URL = os.environ.get(
+    "WAYBACK_CDX_URL", "https://web.archive.org/cdx/search/cdx",
+)
+
+# SPN2 (Save Page Now 2): on-demand Wayback captures, read mode only. When a
+# page read reaches Wayback and the CDX API shows no snapshot at all, an
+# authenticated SPN2 request asks web.archive.org to capture the page now;
+# Searchie polls the job briefly and reads the fresh snapshot if it completes
+# in time. If the capture is still running (or was requested moments ago by
+# another read), the failure message tells the caller to retry: the capture
+# persists server-side, so the next read finds it. Needs archive.org S3 keys
+# (https://archive.org/account/s3.php); without keys the rescue is inert.
+# Side-effect budget belongs to explicit page reads only: research sweeps
+# (full=False) never trigger captures.
+SPN_ENABLED = os.environ.get("SEARCHIE_SPN_ENABLED", "1").lower() in ("1", "true", "yes")
+SPN_ACCESS_KEY = os.environ.get("SPN_ACCESS_KEY", "")
+SPN_SECRET_KEY = os.environ.get("SPN_SECRET_KEY", "")
+SPN_CAPTURE_WAIT = max(0, float(os.environ.get("SPN_CAPTURE_WAIT", "20")))
+SPN_POLL_INTERVAL = max(0.1, float(os.environ.get("SPN_POLL_INTERVAL", "3")))
+SPN_SAVE_URL = os.environ.get("SPN_SAVE_URL", "https://web.archive.org/save")
+SPN_STATUS_URL = os.environ.get("SPN_STATUS_URL", "https://web.archive.org/save/status")
+SPN_REREQUEST_COOLDOWN = max(0, float(os.environ.get("SPN_REREQUEST_COOLDOWN", "120")))
+
+# URLs recently sent to SPN2 in this process (url -> monotonic time of the
+# request), so parallel reads of the same page don't double-request captures.
+# archive.org dedupes server-side too; this just avoids noisy rejections.
+_SPN_RECENT: dict[str, float] = {}
+
+# F6: archive.today fallback scraper (registered before Wayback — its crawlers
+# index bot-walled news faster than the IA, so same-day captures usually land
+# here first). Unofficial API, no key needed: GET /newest/<url> 302-redirects
+# to /<YYYYMMDDhhmmss>/<url>; a far-future timestamp means "never archived".
+ARCHIVETODAY_ENABLED = os.environ.get("SEARCHIE_ALLOW_ARCHIVETODAY", "1").lower() in ("1", "true", "yes")
+ARCHIVETODAY_TIMEOUT = int(os.environ.get("ARCHIVE_TODAY_TIMEOUT", "15"))
+ARCHIVETODAY_MIRRORS = [
+    m.strip().rstrip("/")
+    for m in os.environ.get("ARCHIVE_TODAY_MIRRORS", "archive.ph,archive.today").split(",")
+    if m.strip()
+]
 
 
 # --- Retry policy for external HTTP calls (B1) -------------------------------
@@ -381,6 +439,11 @@ class ObscuraScraper(Scraper):
                 raise RuntimeError(err)
 
             body = stdout.decode("utf-8", errors="replace")
+            if _is_bot_wall_stub(body):
+                # Obscura rendered the wall's challenge page, not the target
+                # (e.g. Cloudflare interstitial). Raise so the scraper chain
+                # falls through; not a transient error, so no retry.
+                raise ValueError("bot-wall challenge page served instead of content")
             logger.debug("[Sub-Agent] Obscura scraped %d chars from %s", len(body), url)
             return body if full else body[:3000]  # Research keeps its excerpt budget.
 
@@ -391,11 +454,56 @@ class ObscuraScraper(Scraper):
             return f"Failed to scrape {url}: {e}"
 
 
+# Bot-walls wrap targets in a short "page" whose body is the challenge
+# interstitial itself, served with HTTP 200 — so scrapers "succeed" without
+# reading anything (observed 2026-10-01: Jina's CAPTCHA stub for reuters.com,
+# Obscura's Cloudflare challenge page for economist.com). Classify these stubs
+# as the failures they are so the scraper chain continues to the next fallback
+# (e.g. Wayback) instead of returning blocked interstitials as a successful
+# read. Deliberately narrow: only these scraper/CDN-authored marker strings,
+# only in stub-length bodies — not a general content-length heuristic. Real
+# pages are longer than the stub cap, so a marker quoted in passing is not
+# misclassified.
+_BOT_WALL_MARKERS = (
+    # Jina's own wrapper for CAPTCHA-walled targets.
+    "Warning: This page maybe requiring CAPTCHA",
+    # archive.today's reCAPTCHA interstitial (often served as HTTP 429).
+    "Please complete the security check to access",
+    # Cloudflare challenge interstitials (title/body/footer lines).
+    "Performing security verification",
+    "Verification successful. Waiting for",
+    "Attention Required! | Cloudflare",
+    "Checking your browser before accessing",
+    "Enable JavaScript and cookies to continue",
+    "Performance & Security by Cloudflare",
+    "Performance and Security by Cloudflare",
+)
+
+# Challenge interstitials are tiny; real articles are not. The marker must
+# also appear near the top of the body.
+_BOT_WALL_STUB_MAX_CHARS = 2000
+_BOT_WALL_MARKER_WINDOW = 800
+
+
+def _is_bot_wall_stub(body: str) -> bool:
+    """True when a body looks like a bot-wall challenge stub, not real content."""
+    return (
+        len(body) < _BOT_WALL_STUB_MAX_CHARS
+        and any(marker in body[:_BOT_WALL_MARKER_WINDOW] for marker in _BOT_WALL_MARKERS)
+    )
+
+
 @register_scraper
 class JinaScraper(Scraper):
     """Jina Reader API: turns a URL into clean markdown.
 
     Timeout 20s (B3) + tenacity retry on transient failures (B1).
+
+    When the target bot-walls Jina itself, Jina returns HTTP 200 with a short
+    CAPTCHA-warning stub instead of the page. That stub is detected and
+    converted into a failure so the chain can fall through (e.g. to the
+    Wayback scraper) and callers get an honest error instead of a
+    content-free "successful" read.
     """
     name = "jina"
 
@@ -421,6 +529,11 @@ class JinaScraper(Scraper):
                     text = (await read_bounded(resp.content, max_bytes)).decode("utf-8", errors="replace")
                 else:
                     text = await resp.text()
+                if _is_bot_wall_stub(text):
+                    # Not a transient error (no retry): Jina itself was
+                    # bot-walled. Message names the mechanism so the read
+                    # chain's failure string is honest in the response meta.
+                    raise ValueError("target served a CAPTCHA wall (Jina blocked)")
                 logger.debug("[Sub-Agent] Scraped %d characters from %s", len(text), url)
                 return text if full else text[:3000]
 
@@ -434,6 +547,422 @@ class JinaScraper(Scraper):
         except Exception as e:
             logger.error("[Sub-Agent] Failed to scrape %s after retries: %s", url, e)
             return f"Failed to scrape {url}: {e}"
+
+
+def _wayback_html_to_markdown(html: str) -> str:
+    """Clean archived HTML and convert it to markdown.
+
+    Wayback serves the original page's HTML (with the `id_` modifier the
+    Wayback toolbar is absent, but the original site's own boilerplate is
+    not). Strip script/style/nav chrome, prefer <article>/<main> when
+    present, and convert with markdownify (bs4 + markdownify are already
+    installed in the runtime venv). Falls back to the whole document if
+    article selection yields nothing usable.
+    """
+    from bs4 import BeautifulSoup
+    from markdownify import markdownify
+
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all([
+        "script", "style", "noscript", "template", "iframe", "form",
+        "nav", "header", "footer", "aside", "svg",
+    ]):
+        tag.decompose()
+
+    candidates = [s for s in (soup.find("article"), soup.find("main")) if s]
+    for candidate in candidates:
+        text = markdownify(str(candidate), strip=["img"]).strip()
+        if len(text) >= 200:  # article/main exists and has real content
+            return _collapse_blank_lines(text)
+
+    text = markdownify(str(soup), strip=["img"]).strip()
+    return _collapse_blank_lines(text)
+
+
+def _collapse_blank_lines(text: str) -> str:
+    """Collapse 3+ consecutive newlines left by HTML->markdown conversion."""
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _archivetoday_html_to_markdown(html: str) -> str:
+    """Extract the captured page from an archive.today snapshot viewer.
+
+    The viewer's own chrome (Saved-from form, snapshot history, share/
+    download links) lives in <div id="HEADER">; the captured DOM is embedded
+    in <div id="CONTENT">. Strip the chrome, then reuse the Wayback cleaning
+    pipeline (scripts/styles/nav/footer stripped, <article>/<main> preferred,
+    whole-document fallback).
+    """
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.select("div#HEADER"):
+        tag.decompose()
+    return _wayback_html_to_markdown(str(soup))
+
+
+# archive.today's /newest/ endpoint redirects unarchived URLs to a far-future
+# placeholder timestamp (observed: 20351231145959) instead of 404-ing.
+_ARCHIVETODAY_NO_SNAPSHOT_TS = "20300000000000"
+
+
+class _ArchiveTodayGuard(ValueError):
+    """Mirror-level bot-guard/unexpected response: try the next mirror."""
+
+
+@register_scraper
+class ArchiveTodayScraper(Scraper):
+    """archive.today fallback scraper: fresher archived copies than Wayback.
+
+    Registered BEFORE WaybackScraper on purpose: archive.today's crawlers
+    index bot-walled news sites faster than the Internet Archive, so same-day
+    captures usually land here first. When this scraper fails (its own
+    bot-guard, no snapshot, mirror down) the chain falls through to
+    Wayback/SPN2 unchanged.
+
+    Unofficial API, no key needed:
+      GET https://<mirror>/newest/<url>
+        -> 302 Location: https://<mirror>/<YYYYMMDDhhmmss>/<original>
+        -> far-future timestamp (>= 2030 sentinel) = "never archived"
+
+    Known limitation: archive.today bot-guards hard (reCAPTCHA interstitial,
+    often with HTTP 429; IP-reputation dependent, observed live 2026-10-01).
+    The guard page is classified and reported as an honest failure — never
+    as content — so the chain falls through instead of returning a
+    successful-looking read.
+    """
+    name = "archivetoday"
+
+    def __init__(self):
+        # A browser-like UA: the plain aiohttp default gets challenged more
+        # aggressively by archive.today's guards.
+        self.headers = {
+            "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
+        }
+
+    @property
+    def enabled(self) -> bool:
+        return ARCHIVETODAY_ENABLED and bool(ARCHIVETODAY_MIRRORS)
+
+    async def scrape(self, session: aiohttp.ClientSession, url: str, *,
+                     full: bool = False, max_bytes: int = 2097152) -> str:
+        logger.info("[Sub-Agent] Deep scraping via archive.today: %s", url)
+
+        async def _do_scrape() -> str:
+            snapshot_url, timestamp = await self._newest_snapshot(session, url)
+            async with session.get(
+                snapshot_url, headers=self.headers, timeout=ARCHIVETODAY_TIMEOUT,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in (403, 429):
+                    # Read the guard page and classify it rather than emitting
+                    # a bare HTTP error: a bot-wall is not transient, so this
+                    # must be a terminal failure, not a retried blip. The
+                    # reCAPTCHA interstitial embeds its text deep inside ~60KB
+                    # of inline styles (marker observed at char ~7000, live
+                    # 2026-10-01), so search the full body, not a head slice.
+                    guard = await resp.text()
+                    if ("Please complete the security check to access" in guard
+                            or _is_bot_wall_stub(guard)):
+                        raise ValueError("archive.today served a CAPTCHA wall")
+                    raise ValueError(
+                        f"archive.today refused the fetch (HTTP {resp.status})")
+                resp.raise_for_status()
+                if full:
+                    html = (await read_bounded(resp.content, max_bytes)).decode(
+                        "utf-8", errors="replace",
+                    )
+                else:
+                    html = await resp.text()
+            body = _archivetoday_html_to_markdown(html)
+            if not body:
+                raise ValueError("extracted empty content from snapshot")
+            provenance = (
+                f"> Note: retrieved from archive.today (snapshot "
+                f"{WaybackScraper._fmt_timestamp(timestamp)}); the live page "
+                f"could not be read.\n\n"
+            )
+            body = provenance + body
+            return body if full else body[:3000]
+
+        try:
+            async for attempt in AsyncRetrying(
+                **_retry_kwargs(),
+                before_sleep=before_sleep_log(logger, logging.WARNING),
+            ):
+                with attempt:
+                    return await _do_scrape()
+        except Exception as e:
+            logger.error("[Sub-Agent] Failed to scrape %s via archive.today: %s", url, e)
+            # str(TimeoutError) is empty; name the type so the failure string
+            # (surfaced in read meta) is never a bare suffix-less stub.
+            return f"Failed to scrape {url}: {e or type(e).__name__}"
+
+    async def _newest_snapshot(self, session: aiohttp.ClientSession,
+                               url: str) -> tuple[str, str]:
+        """Return (snapshot_url, timestamp) of the newest archive.today capture.
+
+        Walks the configured mirrors. A bot-guard response raises
+        _ArchiveTodayGuard so the next mirror gets a chance (mirrors are
+        separate frontends; a guard on one does not imply the others).
+        Raises ValueError("no archive.today snapshot available") when the
+        /newest/ redirect carries the far-future sentinel timestamp — a
+        clean, non-retryable result, not a transient error.
+        """
+        last_guard: Optional[ValueError] = None
+        for mirror in ARCHIVETODAY_MIRRORS:
+            newest_url = f"https://{mirror}/newest/{url}"
+            try:
+                async with session.get(
+                    newest_url, headers=self.headers, timeout=ARCHIVETODAY_TIMEOUT,
+                    allow_redirects=False,
+                ) as resp:
+                    if resp.status == 404:
+                        # Some mirrors 404 /newest/ for never-archived URLs
+                        # (live 2026-10-01) instead of redirecting to the
+                        # 2035 sentinel — same "no snapshot" semantics.
+                        raise ValueError("no archive.today snapshot available")
+                    if resp.status in (403, 429):
+                        # Drain the guard page so the pooled connection stays
+                        # reusable, then try the next mirror (separate
+                        # frontends: a guard on one does not imply the others).
+                        await resp.read()
+                        raise _ArchiveTodayGuard(
+                            f"archive.today ({mirror}) served a CAPTCHA wall "
+                            f"(HTTP {resp.status})")
+                    resp.raise_for_status()
+                    location = str(resp.headers.get("Location") or "")
+            except _ArchiveTodayGuard as exc:
+                last_guard = exc
+                logger.warning("[Sub-Agent] %s; trying next mirror", exc)
+                continue
+            match = re.match(r"^https?://[^/]+/(\d{14})/", location)
+            if not match:
+                raise _ArchiveTodayGuard(
+                    f"archive.today ({mirror}) unexpected /newest/ redirect: "
+                    f"{location[:120] or 'none'}")
+            timestamp = match.group(1)
+            if timestamp >= _ARCHIVETODAY_NO_SNAPSHOT_TS:
+                # Far-future placeholder: the URL has never been archived.
+                raise ValueError("no archive.today snapshot available")
+            # The redirect target IS the snapshot page on the same mirror.
+            return location, timestamp
+        raise last_guard or ValueError("no archive.today mirrors configured")
+
+
+@register_scraper
+class WaybackScraper(Scraper):
+    """Internet Archive Wayback Machine: last-resort scraper for bot-walled pages.
+
+    Runs last in the SCRAPERS chain (Obscura -> Jina -> archive.today ->
+    Wayback), so it only fires when the live-page scrapers and archive.today
+    all fail — e.g. Reuters CAPTCHA-walling Obscura and r.jina.ai on
+    2026-10-01 while the article was readable from an archived copy.
+
+    SPN2 rescue (read mode only): when the CDX API shows no snapshot at all
+    and SPN2 is configured (S3 keys + SEARCHIE_SPN_ENABLED), an on-demand
+    capture is requested and polled briefly. If it completes within the
+    budget the fresh snapshot is read immediately; if it is still running
+    the failure message asks the caller to retry — the capture persists
+    server-side, so the next read succeeds. Research sweeps (full=False)
+    never trigger captures: side effects stay on explicit page reads.
+
+    Discovery uses the CDX API, not /wayback/available: the availability
+    endpoint was observed returning empty archived_snapshots even for
+    heavily-crawled URLs (flaky under load). The newest 200/text/html
+    capture is fetched with the `id_` modifier, which returns the raw
+    original HTML without the Wayback toolbar/banner.
+
+    Snapshot staleness is disclosed up front: a provenance line naming the
+    capture timestamp is prepended to the content, so callers (and the LLM
+    compression prompt) can tell an archived copy from a live read.
+
+    Failure handling follows the "Failed to scrape {url}: ..." convention so
+    _derive_engine_status and the page-reader fallback chain work unchanged.
+    """
+    name = "wayback"
+
+    @property
+    def enabled(self) -> bool:
+        return WAYBACK_ENABLED
+
+    async def scrape(self, session: aiohttp.ClientSession, url: str, *,
+                     full: bool = False, max_bytes: int = 2097152) -> str:
+        logger.info("[Sub-Agent] Deep scraping via Wayback Machine: %s", url)
+
+        async def _do_scrape() -> str:
+            timestamp, original = await self._latest_snapshot(session, url, full=full)
+            snapshot_url = f"https://web.archive.org/web/{timestamp}id_/{original}"
+            async with session.get(snapshot_url, timeout=WAYBACK_TIMEOUT) as resp:
+                resp.raise_for_status()
+                if full:
+                    html = (await read_bounded(resp.content, max_bytes)).decode(
+                        "utf-8", errors="replace",
+                    )
+                else:
+                    html = await resp.text()
+            # aiohttp auto-decompresses gzip by default; do NOT set an
+            # Accept-Encoding header manually or the body arrives encoded.
+            body = _wayback_html_to_markdown(html)
+            if not body:
+                raise ValueError("extracted empty content from snapshot")
+            provenance = (
+                f"> Note: retrieved from the Internet Archive Wayback Machine "
+                f"(snapshot {self._fmt_timestamp(timestamp)}); the live page "
+                f"could not be read.\n\n"
+            )
+            body = provenance + body
+            return body if full else body[:3000]
+
+        try:
+            async for attempt in AsyncRetrying(
+                **_retry_kwargs(),
+                before_sleep=before_sleep_log(logger, logging.WARNING),
+            ):
+                with attempt:
+                    return await _do_scrape()
+        except Exception as e:
+            logger.error("[Sub-Agent] Failed to scrape %s via Wayback: %s", url, e)
+            # str(TimeoutError) is empty; name the type so the failure string
+            # (surfaced in read meta) is never a bare suffix-less stub.
+            return f"Failed to scrape {url}: {e or type(e).__name__}"
+
+    @property
+    def spn_ready(self) -> bool:
+        """SPN2 rescue available: enabled by env AND both S3 keys present."""
+        return SPN_ENABLED and bool(SPN_ACCESS_KEY) and bool(SPN_SECRET_KEY)
+
+    async def _latest_snapshot(self, session: aiohttp.ClientSession,
+                               url: str, *, full: bool = False) -> tuple[str, str]:
+        """Return (timestamp, original_url) of the newest 200/text/html capture.
+
+        Raises ValueError("no Wayback snapshot available") when the CDX query
+        yields no usable snapshot — a clean "no snapshot" result, not a
+        transient error, so callers can surface an honest message instead of
+        retrying. In read mode (full=True) with SPN2 configured, that case
+        first triggers an on-demand capture (see _spn2_rescue): the exception
+        only propagates when the capture cannot be used within this read.
+        """
+        try:
+            return await self._cdx_latest(session, url)
+        except ValueError:
+            if full and self.spn_ready:
+                return await self._spn2_rescue(session, url)
+            raise
+
+    async def _cdx_latest(self, session: aiohttp.ClientSession,
+                          url: str) -> tuple[str, str]:
+        """Newest usable capture via the CDX API; ValueError when none."""
+        # Percent-encode the whole target URL: CDX matchType is exact by
+        # default, and unencoded '&' in the target would otherwise truncate
+        # the CDX query for URLs that carry query parameters.
+        cdx_url = (
+            f"{WAYBACK_CDX_URL}?url={quote(url, safe='')}&output=json&limit=-1"
+            f"&filter=statuscode:200&filter=mimetype:text/html"
+        )
+        async with session.get(cdx_url, timeout=15) as resp:
+            resp.raise_for_status()
+            rows = await resp.json(content_type=None)
+        # rows[0] is the header ["urlkey", "timestamp", ...]; data follows.
+        data = [r for r in (rows or [])[1:] if len(r) >= 3 and r[1]]
+        if not data:
+            raise ValueError("no Wayback snapshot available")
+        return str(data[-1][1]), str(data[-1][2])
+
+    async def _spn2_rescue(self, session: aiohttp.ClientSession,
+                           url: str) -> tuple[str, str]:
+        """Ask SPN2 to capture `url` now; return the fresh snapshot.
+
+        Authenticated POST (LOW <accesskey>:<secret> S3 header), then a
+        bounded poll of the job status. Three outcomes:
+          - success within SPN_CAPTURE_WAIT: the payload carries the capture
+            timestamp, so the caller can fetch the snapshot immediately
+            (no CDX index lag involved);
+          - still running: ValueError asking the caller to retry — the
+            capture persists server-side, so the next read finds it;
+          - failure: ValueError carrying SPN2's own message (targets can
+            refuse the IA fetcher too — Reuters 401s it; archive.org also
+            caps captures per URL per day).
+        A per-process cooldown map prevents parallel reads of the same URL
+        from double-requesting captures (archive.org dedupes server-side
+        as well).
+        """
+        now = time.monotonic()
+        last = _SPN_RECENT.get(url, 0.0)
+        if now - last < SPN_REREQUEST_COOLDOWN:
+            raise ValueError(
+                "no Wayback snapshot available; SPN2 capture was just "
+                "requested \u2014 retry in a minute")
+        # Keep the cooldown map from growing without bound.
+        for stale in [k for k, t in _SPN_RECENT.items() if now - t >= SPN_REREQUEST_COOLDOWN]:
+            _SPN_RECENT.pop(stale, None)
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"LOW {SPN_ACCESS_KEY}:{SPN_SECRET_KEY}",
+        }
+        async with session.post(SPN_SAVE_URL, headers=headers,
+                                data={"url": url}, timeout=15) as resp:
+            if resp.status in (401, 403):
+                # Bad/insufficient keys: not transient, don't burn retries.
+                raise ValueError(
+                    "SPN2 rejected the capture request: unauthorized "
+                    "(check SPN_ACCESS_KEY/SPN_SECRET_KEY)")
+            resp.raise_for_status()
+            payload = await resp.json(content_type=None)
+        job_id = (payload or {}).get("job_id")
+        if not job_id:
+            # Verified live: SPN2 rejects inline with status:error and a
+            # message (e.g. per-URL daily capture cap) and no job_id.
+            message = (payload or {}).get("message") or f"HTTP {resp.status}"
+            raise ValueError(f"SPN2 rejected the capture request: {message}")
+        _SPN_RECENT[url] = now
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SPN_CAPTURE_WAIT
+        while True:
+            status = await self._spn2_status(session, job_id, headers)
+            state = (status or {}).get("status")
+            if state == "success":
+                timestamp = str((status or {}).get("timestamp") or "")
+                if timestamp.isdigit() and len(timestamp) == 14:
+                    return timestamp, url
+                # Success without a usable timestamp: try one CDX re-query
+                # (the capture may not be indexed yet).
+                try:
+                    return await self._cdx_latest(session, url)
+                except ValueError:
+                    raise ValueError(
+                        "no Wayback snapshot available; SPN2 capture "
+                        "succeeded but is not queryable yet \u2014 retry in a minute")
+            if state == "error":
+                raise ValueError(
+                    f"SPN2 capture failed: "
+                    f"{(status or {}).get('message') or 'unknown error'}")
+            if loop.time() >= deadline:
+                raise ValueError(
+                    "no Wayback snapshot available; SPN2 capture is still "
+                    "running \u2014 retry in a minute")
+            await asyncio.sleep(min(SPN_POLL_INTERVAL,
+                                    max(0.0, deadline - loop.time())))
+
+    async def _spn2_status(self, session: aiohttp.ClientSession, job_id: str,
+                           headers: dict) -> dict:
+        """Poll one SPN2 job. 4xx responses are terminal (bad/unknown job)."""
+        async with session.get(f"{SPN_STATUS_URL}/{job_id}", headers=headers,
+                               timeout=10) as resp:
+            if resp.status >= 400:
+                raise ValueError(f"SPN2 status check failed: HTTP {resp.status}")
+            return await resp.json(content_type=None)
+
+    @staticmethod
+    def _fmt_timestamp(timestamp: str) -> str:
+        """Render a CDX timestamp (YYYYMMDDhhmmss) as a readable UTC stamp."""
+        ts = timestamp.ljust(14, "0")
+        try:
+            return (f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} "
+                    f"{ts[8:10]}:{ts[10:12]}:{ts[12:14]} UTC")
+        except (ValueError, IndexError):
+            return timestamp
 
 
 # --- Phase 3: HTTP client configuration ------------------------------------
@@ -527,7 +1056,8 @@ async def _scrape_with_fallback(
 
 # AsyncOpenAI/httpx connection pool settings
 SEARCHIE_OPENAI_POOL_SIZE = int(os.environ.get("SEARCHIE_OPENAI_POOL_SIZE", "20"))
-SEARCHIE_OPENAI_TIMEOUT = float(os.environ.get("SEARCHIE_OPENAI_TIMEOUT", "120.0"))
+# QwenCPU may need several minutes to prefill large research payloads.
+SEARCHIE_OPENAI_TIMEOUT = float(os.environ.get("SEARCHIE_OPENAI_TIMEOUT", "240.0"))
 
 
 class MegaResearchSubAgent:
@@ -589,8 +1119,14 @@ class MegaResearchSubAgent:
             await self._http_client.aclose()
             logger.info("[Sub-Agent] Closed AsyncOpenAI/httpx client")
 
-    async def run_sweep(self, topic: str) -> tuple[str, dict, list[str]]:
+    async def run_sweep(self, topic: str, scrape_top: int = 2) -> tuple[str, dict, list[str]]:
         """Coordinates the parallel search, URL extraction, deep scraping, and compilation.
+
+        scrape_top: how many discovered URLs to deep-scrape into the payload
+        (default 2, the historical behavior). Pass 0 to get URL discovery
+        only — used by the deep-research controller (deep_research.py),
+        which scrapes its own URL selection across rounds instead.
+        
 
         Uses the F2 engine registry: iterates `SEARCH_ENGINES` for the
         parallel search phase and `SCRAPERS` for the deep-scrape phase.
@@ -658,7 +1194,7 @@ class MegaResearchSubAgent:
         )
 
         # ---- Step 3: deep-scrape top URLs with all enabled scrapers ----
-        target_urls_to_scrape = discovered_urls[:2]
+        target_urls_to_scrape = discovered_urls[:max(0, scrape_top)]
         logger.info(
             "[Sub-Agent] Selecting %d target URLs for deep scraping.",
             len(target_urls_to_scrape),

@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, Literal
@@ -13,6 +14,15 @@ from typing import Optional, Literal
 # import below works without any sys.path manipulation as long as you
 # run from the searchie root.
 SEARCHIE_DIR = Path(__file__).resolve().parent
+
+# Load .env (if present) BEFORE any module that reads os.environ at import
+# time (financial_data, mega_research_sub_agent, page_reader). Real
+# environment variables always win: load_dotenv() never overrides them.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(SEARCHIE_DIR / ".env")
+except ImportError:  # pragma: no cover
+    pass
 
 # Financial data helper (yfinance-backed ticker detection + chart fetch)
 import financial_data  # noqa: E402
@@ -28,6 +38,7 @@ _page_reader = page_reader.PageReader()
 # persistent aiohttp session, AsyncOpenAI client, and (in C1) the
 # cross-request result cache.
 from mega_research_sub_agent import MegaResearchSubAgent, run_research  # noqa: E402
+from deep_research import DeepResearchController, deep_config, DEEP_RUN_DIR  # noqa: E402
 
 # Prometheus metrics (E2). Imported lazily so that the prometheus_client
 # dependency is optional — if it's missing, /metrics simply doesn't get
@@ -108,7 +119,11 @@ class ChatRequest(BaseModel):
     """Payload from another agent."""
     sender: str = Field(description="Name/ID of the calling agent for logging")
     query: str = Field(..., min_length=1, max_length=2048, description="Research question or a single HTTP(S) URL")
-    mode: Literal["auto", "research", "read"] = "auto"
+    mode: Literal["auto", "research", "read", "deep"] = "auto"
+    resume: Optional[str] = Field(
+        default=None,
+        description="(POST /research only) resume a persisted deep run by run_id",
+    )
 
     class Config:
         json_schema_extra = {
@@ -168,6 +183,39 @@ class SearchieResponse(BaseModel):
         default=None,
         description="Same as consolidated_facts, with [N] markers bound to source URLs.",
     )
+
+    # --- Deep research mode (mode: "deep", deepplan.md Chunk 4) ----------------
+    # A deep run is iterative (plan -> sweep -> scrape -> extract -> reflect
+    # over multiple rounds) and ends with a full cited report. The classic
+    # fields above stay populated for backward compatibility:
+    # consolidated_facts carries the fact texts, contradictions_or_anomalies
+    # the accumulated contradictions, critical_links the top 5 sources.
+    report_title: Optional[str] = Field(default=None, description="Deep mode: report title")
+    summary: Optional[str] = Field(default=None, description="Deep mode: executive summary")
+    report_markdown: Optional[str] = Field(default=None, description="Deep mode: full markdown report with [N] citations")
+    open_gaps: Optional[list[str]] = Field(default=None, description="Deep mode: questions the research could not answer")
+    sources: Optional[list[str]] = Field(default=None, description="Deep mode: every source URL, index i = citation [i+1]")
+    rounds_used: Optional[int] = Field(default=None, description="Deep mode: research rounds executed")
+    stop_reason: Optional[str] = Field(default=None, description="Deep mode: why the loop stopped (sufficient / budget cap)")
+
+
+class DeepJobCreated(BaseModel):
+    """Response to POST /research (async deep-research job)."""
+    job_id: str = Field(description="Opaque job id; poll GET /research/{job_id}")
+    status: str = "queued"
+    poll: str = Field(description="Relative URL to poll for status/result")
+
+
+class DeepJobStatus(BaseModel):
+    """Response to GET /research/{job_id}."""
+    job_id: str
+    status: Literal["queued", "running", "done", "error"]
+    query: str
+    created_at: float = Field(description="unix seconds when the job was accepted")
+    progress: Optional[dict] = Field(default=None, description="Live progress snapshot while running (round, facts, sources, ...)")
+    result: Optional[dict] = Field(default=None, description="Full SearchieResponse payload once status=done")
+    error: Optional[str] = Field(default=None, description="Error message once status=error")
+    finished_at: Optional[float] = Field(default=None, description="unix seconds when the job finished (done or error)")
 
     class Config:
         json_schema_extra = {
@@ -297,7 +345,7 @@ class TokenBucketRateLimiter:
 # Initialize from env. Defaults: 1 req/s sustained, burst of 5.
 SEARCHIE_RATE_LIMIT_RPS = float(os.environ.get("SEARCHIE_RATE_LIMIT_RPS", "1.0"))
 SEARCHIE_RATE_LIMIT_BURST = int(os.environ.get("SEARCHIE_RATE_LIMIT_BURST", "5"))
-SEARCHIE_TIMEOUT = int(os.environ.get("SEARCHIE_TIMEOUT", "600"))
+SEARCHIE_TIMEOUT = int(os.environ.get("SEARCHIE_TIMEOUT", "1200"))
 # Phase 7: Rate limiter memory bounds
 SEARCHIE_RATE_LIMIT_MAX_BUCKETS = int(os.environ.get("SEARCHIE_RATE_LIMIT_MAX_BUCKETS", "1000"))
 SEARCHIE_RATE_LIMIT_IDLE_TIMEOUT = float(os.environ.get("SEARCHIE_RATE_LIMIT_IDLE_TIMEOUT", "3600"))
@@ -574,6 +622,24 @@ if _PROMETHEUS_AVAILABLE:
         "searchie_inflight_shared_cancellations_total",
         "Number of times a shared in-flight task was cancelled.",
     )
+    # Deep research jobs (deepplan.md Chunk 5). Note: per-job round counts
+    # live in the searchie_deep_rounds histogram (a plain _total counter
+    # would be meaningless summed across runs).
+    DEEP_JOBS = Counter(
+        "searchie_deep_jobs_total",
+        "Deep-research jobs by outcome.",
+        labelnames=("sender", "outcome"),  # outcome: success | error | queue_timeout | cancelled
+    )
+    DEEP_ROUNDS = Histogram(
+        "searchie_deep_rounds",
+        "Rounds used per completed deep-research job.",
+        buckets=(1, 2, 3, 5, 8, 10, 15, 20),
+    )
+    DEEP_STOP_REASONS = Counter(
+        "searchie_deep_stop_reason_total",
+        "Why deep-research loops stopped (normalized reason).",
+        labelnames=("reason",),
+    )
 
 # --- FastAPI app --------------------------------------------------------------
 
@@ -845,6 +911,200 @@ async def health_probe(request: Request):
     return body
 
 
+
+
+
+def _deep_research_response(result: dict, elapsed: float) -> SearchieResponse:
+    """Map a DeepResearchController.run() result into a SearchieResponse.
+
+    The classic fields stay populated for backward compatibility with
+    existing consumers: consolidated_facts carries the fact texts,
+    contradictions_or_anomalies the accumulated contradictions, and
+    critical_links the top 5 sources. The full report lives in the new
+    deep-mode fields.
+    """
+    report = result.get("report") or {}
+    state = result.get("state") or {}
+    facts = [str(f.get("text", "")).strip() for f in state.get("facts", []) if f.get("text")]
+    sources = [str(s) for s in (report.get("sources") or [])]
+    return SearchieResponse(
+        mode="research",
+        consolidated_facts=facts,
+        contradictions_or_anomalies=[str(c) for c in state.get("contradictions", [])],
+        critical_links=sources[:5],
+        report_title=report.get("title"),
+        summary=report.get("summary"),
+        report_markdown=report.get("report_markdown"),
+        open_gaps=report.get("open_gaps") or [],
+        sources=sources,
+        rounds_used=result.get("rounds_used"),
+        stop_reason=result.get("stop_reason"),
+        elapsed_seconds=round(elapsed, 2),
+        meta={
+            "deep": True,
+            "progress": result.get("progress"),
+            "engine_calls": state.get("engine_calls", {}),
+        },
+    )
+
+
+# --- Chunk 5: async deep-research job registry (POST /research) ----------------
+
+SEARCHIE_DEEP_JOB_TTL = int(os.environ.get("SEARCHIE_DEEP_JOB_TTL", "3600"))  # keep finished jobs 1h
+SEARCHIE_DEEP_JOB_MAX = int(os.environ.get("SEARCHIE_DEEP_JOB_MAX", "200"))
+SEARCHIE_DEEP_JOBS_CLEANUP_INTERVAL = int(os.environ.get("SEARCHIE_DEEP_JOBS_CLEANUP_INTERVAL", "300"))
+
+# In-memory job registry. Jobs are plain-data snapshots (no controller/agent
+# references) so finished jobs garbage-collect cleanly.
+_deep_jobs: dict[str, dict] = {}
+_last_deep_jobs_cleanup = 0.0
+
+
+def _create_deep_job(sender: str, query: str) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    _deep_jobs[job_id] = {
+        "job_id": job_id,
+        "sender": sender,
+        "query": query,
+        "status": "queued",
+        "created_at": time.time(),
+        "progress": None,
+        "result": None,
+        "error": None,
+        "finished_at": None,
+    }
+    return job_id
+
+
+def _normalize_stop_reason(stop_reason: Optional[str]) -> str:
+    """Collapse a free-form stop_reason into a bounded metrics label."""
+    s = (stop_reason or "").lower()
+    if "sufficient" in s:
+        return "sufficient"
+    if "max_rounds" in s:
+        return "max_rounds"
+    if "max_seconds" in s:
+        return "max_seconds"
+    if "max_llm_calls" in s:
+        return "max_llm_calls"
+    if "max_urls" in s:
+        return "max_urls"
+    if "without new facts" in s:
+        return "no_new_facts"
+    if "no new queries" in s:
+        return "no_new_queries"
+    return "other"
+
+
+async def _deep_jobs_cleanup() -> int:
+    """Evict finished jobs past TTL and cap the registry (interval-gated).
+
+    Running/queued jobs are never evicted. Returns number removed.
+    Called lazily from the GET endpoint, mirroring the cache-cleanup pattern.
+    """
+    global _last_deep_jobs_cleanup
+    now = time.time()  # wall clock: finished_at is recorded with time.time()
+    if now - _last_deep_jobs_cleanup < SEARCHIE_DEEP_JOBS_CLEANUP_INTERVAL:
+        return 0
+    _last_deep_jobs_cleanup = now
+    removed = 0
+    finished = [j for j in _deep_jobs.values() if j["finished_at"] is not None]
+    for j in finished:
+        if now - j["finished_at"] > SEARCHIE_DEEP_JOB_TTL:
+            _deep_jobs.pop(j["job_id"], None)
+            removed += 1
+    # Cap enforcement: evict oldest finished jobs first.
+    finished = [j for j in _deep_jobs.values() if j["finished_at"] is not None]
+    overflow = len(_deep_jobs) - SEARCHIE_DEEP_JOB_MAX
+    if overflow > 0:
+        for j in sorted(finished, key=lambda x: x["finished_at"])[:overflow]:
+            _deep_jobs.pop(j["job_id"], None)
+            removed += 1
+    return removed
+
+
+async def _deep_job_worker(job_id: str, sender: str, query: str,
+                           resume_path: Optional[str] = None) -> None:
+    """Background worker for one deep-research job.
+
+    Acquires a research slot (so deep jobs can't starve /chat research),
+    runs the controller, and stores plain-data snapshots into the job
+    record. Never raises: every failure path lands in job["error"].
+    """
+    job = _deep_jobs.get(job_id)
+    if job is None:
+        return
+    slot_acquired = False
+    t0 = time.monotonic()
+    try:
+        acquired = await _acquire_research_slot()
+        slot_acquired = bool(acquired)
+        if not acquired:
+            logger.warning("[%s] Deep job %s: research queue timeout", sender, job_id)
+            job.update(status="error", error=f"Research queue timeout ({SEARCHIE_RESEARCH_QUEUE_TIMEOUT}s)",
+                       finished_at=time.time())
+            if _PROMETHEUS_AVAILABLE:
+                DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="queue_timeout").inc()
+            return
+        if _PROMETHEUS_AVAILABLE:
+            RESEARCH_ACTIVE.inc()
+        job["status"] = "running"
+        logger.info("[%s] Deep job %s: starting (%d rounds max)", sender, job_id, deep_config()["max_rounds"])
+        agent = get_agent()
+        if resume_path:
+            logger.info("[%s] Deep job %s: resuming from %s", sender, job_id, resume_path)
+            controller = DeepResearchController.from_saved(agent, resume_path, config=deep_config())
+        else:
+            controller = DeepResearchController(agent, query, config=deep_config(), run_id=job_id)
+
+        def _on_progress(progress: dict) -> None:
+            job["progress"] = progress
+
+        controller.progress_callback = _on_progress
+        result = await controller.run()
+        elapsed = time.monotonic() - t0
+        resp = _deep_research_response(result, elapsed)
+        job["result"] = resp.model_dump()
+        job["status"] = "done"
+        job["finished_at"] = time.time()
+        # Chunk 6: deep results land in the result cache, so a repeat deep
+        # query (via POST /research or /chat mode=deep) is served instantly.
+        try:
+            await _cache_put(
+                f"{_make_cache_key(sender, query)}|deep",
+                resp.model_dump(exclude={"elapsed_seconds"}),
+            )
+            if _PROMETHEUS_AVAILABLE:
+                CACHE_SIZE.observe(await _cache_size())
+        except Exception as e:
+            logger.warning("[%s] Deep job %s: failed to cache result: %s", sender, job_id, e)
+        logger.info(
+            "[%s] Deep job %s done: %s (%.1fs)",
+            sender, job_id, result.get("stop_reason"), elapsed,
+        )
+        if _PROMETHEUS_AVAILABLE:
+            DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="success").inc()
+            DEEP_ROUNDS.observe(result.get("rounds_used") or 0)
+            DEEP_STOP_REASONS.labels(reason=_normalize_stop_reason(result.get("stop_reason"))).inc()
+    except asyncio.CancelledError:
+        # Server shutdown (or task cancellation) — record, don't re-raise:
+        # this is a fire-and-forget worker and the event loop is going away.
+        job.update(status="error", error="cancelled (server shutdown)", finished_at=time.time())
+        if _PROMETHEUS_AVAILABLE:
+            DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="cancelled").inc()
+        logger.warning("[%s] Deep job %s cancelled", sender, job_id)
+    except Exception as exc:  # noqa: BLE001 — every failure must land in the job record
+        logger.exception("[ERROR] Deep job %s failed for [%s]: %s", job_id, sender, exc)
+        job.update(status="error", error=f"{type(exc).__name__}: {exc}", finished_at=time.time())
+        if _PROMETHEUS_AVAILABLE:
+            DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="error").inc()
+    finally:
+        if slot_acquired:
+            _release_research_slot()
+            if _PROMETHEUS_AVAILABLE:
+                RESEARCH_ACTIVE.dec()
+
+
 @app.post(
     "/chat",
     response_model=SearchieResponse,
@@ -855,6 +1115,7 @@ async def health_probe(request: Request):
         "queries run multi-engine research. Override with mode=read or research."
     ),
 )
+
 async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
     # Phase 9: Optional API token authentication
     if SEARCHIE_API_TOKEN:
@@ -890,6 +1151,10 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
 
     if not query:
         raise HTTPException(status_code=400, detail="Query must not be blank")
+    # Deep research mode (deepplan.md Chunk 4): always research-shaped — a
+    # deep run never degrades to single-URL reads. resolve_mode passes
+    # unknown modes through as "research", so URL detection never kicks in.
+    deep_mode = chat_request.mode == "deep"
     try:
         mode = page_reader.resolve_mode(query, chat_request.mode)
     except page_reader.PageReadError as exc:
@@ -917,6 +1182,10 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
     # C1: Check the result cache before spawning the sub-agent. A hit returns
     # the previous response in microseconds instead of seconds/minutes.
     cache_key = _make_cache_key(sender, query)
+    if deep_mode:
+        # A deep report and a quick research result for the same query are
+        # different artifacts — keep their cache and in-flight keys apart.
+        cache_key = f"{cache_key}|deep"
     cache_hit = await _cache_get(cache_key)
     if cache_hit is not None:
         cached_payload, age = cache_hit
@@ -987,6 +1256,30 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
         prevents double-timeout issues and ensures proper cancellation
         propagation.
         """
+        # --- Deep research path (deepplan.md Chunk 4) ----------------------------
+        # mode == "deep" bypasses the financial short-circuit and the
+        # single-shot run_research; the controller iterates internally and
+        # enforces its own SEARCHIE_DEEP_* budgets. The outer asyncio.wait_for
+        # (SEARCHIE_TIMEOUT) still bounds the whole thing, so the deep
+        # wall-clock budget must stay below it.
+        if deep_mode:
+            cfg = deep_config()
+            if cfg["max_seconds"] >= SEARCHIE_TIMEOUT:
+                logger.warning(
+                    "[%s] Deep budget %.0fs >= server timeout %.0fs; the outer "
+                    "timeout will kill the run first",
+                    sender, cfg["max_seconds"], SEARCHIE_TIMEOUT,
+                )
+            agent = get_agent()
+            controller = DeepResearchController(agent, query, config=cfg)
+            logger.info("[%s] Starting DEEP research (%d rounds max)", sender, cfg["max_rounds"])
+            result = await controller.run()
+            logger.info(
+                "[%s] Deep research done: %s",
+                sender, result.get("stop_reason"),
+            )
+            return result, None
+
         # --- Financial-data short-circuit -----------------------------------------
         # If the query mentions a stock/crypto/forex ticker, fetch Yahoo Finance chart
         # data via financial_data.py and pass it as --ticker-data to the sub-agent.
@@ -1045,9 +1338,12 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
                 asyncio.shield(existing_task), timeout=SEARCHIE_TIMEOUT
             )
             # Build response from shared result
-            response_obj = SearchieResponse(
-                **searchie_utils.sanitize_response_keys(result)
-            )
+            if deep_mode:
+                response_obj = _deep_research_response(result, time.monotonic() - t0)
+            else:
+                response_obj = SearchieResponse(
+                    **searchie_utils.sanitize_response_keys(result)
+                )
             response_obj.elapsed_seconds = round(time.monotonic() - t0, 2)
             if _PROMETHEUS_AVAILABLE:
                 REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="success").inc()
@@ -1131,14 +1427,24 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
                 elapsed_seconds=round(elapsed, 2),
             )
 
-        response_obj = SearchieResponse(
-            **searchie_utils.sanitize_response_keys(result)
-        )
-        logger.info(
-            "[COMPLETED] Searchie returned %d facts, %d links for [%s] in %.1fs",
-            len(response_obj.consolidated_facts),
-            len(response_obj.critical_links), sender, elapsed,
-        )
+        if deep_mode:
+            response_obj = _deep_research_response(result, elapsed)
+            logger.info(
+                "[COMPLETED] Deep research for [%s]: %d rounds, %d facts, %d sources in %.1fs (%s)",
+                sender, response_obj.rounds_used or 0,
+                len(response_obj.consolidated_facts),
+                len(response_obj.sources or []), elapsed,
+                response_obj.stop_reason,
+            )
+        else:
+            response_obj = SearchieResponse(
+                **searchie_utils.sanitize_response_keys(result)
+            )
+            logger.info(
+                "[COMPLETED] Searchie returned %d facts, %d links for [%s] in %.1fs",
+                len(response_obj.consolidated_facts),
+                len(response_obj.critical_links), sender, elapsed,
+            )
         response_obj.elapsed_seconds = round(elapsed, 2)
         if _PROMETHEUS_AVAILABLE:
             REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="success").inc()
@@ -1190,6 +1496,119 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
             if _PROMETHEUS_AVAILABLE:
                 RESEARCH_ACTIVE.dec()
             logger.info("[%s] Released research slot", sender)
+
+
+# --- Chunk 5: async deep-research endpoints (deepplan.md) ---------------------
+
+
+@app.post(
+    "/research",
+    response_model=DeepJobCreated,
+    summary="Start an async deep-research job",
+    description=(
+        "Kick off a deep research run (iterative plan/search/extract/reflect "
+        "loop ending in a full cited report). Returns a job_id immediately; "
+        "poll GET /research/{job_id} for progress and the final report."
+    ),
+)
+async def create_research_job(request: Request, body: ChatRequest) -> DeepJobCreated:
+    # Same auth / sender / rate-limit gates as /chat.
+    if SEARCHIE_API_TOKEN:
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer ") or auth_header[7:] != SEARCHIE_API_TOKEN:
+            if _PROMETHEUS_AVAILABLE:
+                REQUEST_COUNT.labels(sender="unauthorized", outcome="unauthorized").inc()
+            raise HTTPException(status_code=401, detail="Unauthorized: valid API token required")
+    if len(body.sender) > SEARCHIE_SENDER_MAX_LENGTH:
+        raise HTTPException(status_code=400, detail=f"Sender too long (max {SEARCHIE_SENDER_MAX_LENGTH} characters)")
+    sender = body.sender
+    if not await _rate_limiter.acquire(sender):
+        logger.warning("[%s] Rate limit exceeded on POST /research", sender)
+        if _PROMETHEUS_AVAILABLE:
+            REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="rate_limited").inc()
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded for sender '{sender}'. "
+                   f"Limit: {SEARCHIE_RATE_LIMIT_RPS} req/s, burst {SEARCHIE_RATE_LIMIT_BURST}.",
+        )
+    query = body.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query must not be blank")
+
+    # Chunk 6: optional resume of a persisted run snapshot. The run_id is
+    # validated against path traversal and resolved inside DEEP_RUN_DIR only.
+    resume_path: Optional[str] = None
+    if body.resume:
+        run_id = body.resume.strip()
+        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+            raise HTTPException(status_code=400, detail="Invalid resume id")
+        candidate = DEEP_RUN_DIR / f"{run_id}.json"
+        if not candidate.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail=f"No persisted run snapshot for run_id '{run_id}'",
+            )
+        resume_path = str(candidate)
+
+    # Chunk 6: cache retrieval — a repeat deep query is answered instantly.
+    # The worker stores deep results under the sender|query|deep cache key.
+    deep_cache_key = f"{_make_cache_key(sender, query)}|deep"
+    cached = await _cache_get(deep_cache_key) if resume_path is None else None
+    job_id = _create_deep_job(sender, query)
+    if cached is not None:
+        cached_payload, age = cached
+        resp = SearchieResponse(**searchie_utils.sanitize_response_keys(cached_payload))
+        resp.elapsed_seconds = 0.0
+        meta = resp.meta or {}
+        meta["cached"] = True
+        meta["cache_age_seconds"] = round(age, 2)
+        resp.meta = meta
+        job = _deep_jobs[job_id]
+        job.update(
+            status="done",
+            result=resp.model_dump(),
+            finished_at=time.time(),
+            progress=(meta.get("progress") if isinstance(meta, dict) else None),
+        )
+        logger.info("[%s] Deep job %s: cache HIT (age %.1fs) — instant result", sender, job_id, age)
+        if _PROMETHEUS_AVAILABLE:
+            CACHE_HITS.labels(sender=_normalize_sender_for_metrics(sender)).inc()
+            DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="cache_hit").inc()
+        return DeepJobCreated(job_id=job_id, status="done", poll=f"/research/{job_id}")
+
+    asyncio.create_task(_deep_job_worker(job_id, sender, query, resume_path))
+    logger.info("[%s] Deep research job created: %s (%d chars)", sender, job_id, len(query))
+    if _PROMETHEUS_AVAILABLE:
+        REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="deep_job_created").inc()
+    return DeepJobCreated(job_id=job_id, status="queued", poll=f"/research/{job_id}")
+
+
+@app.get(
+    "/research/{job_id}",
+    response_model=DeepJobStatus,
+    summary="Poll a deep-research job",
+    description=(
+        "Returns the job status, a live progress snapshot while running, and "
+        "the full SearchieResponse payload (report included) once done. "
+        "Unknown job ids 404; finished jobs are kept for "
+        "SEARCHIE_DEEP_JOB_TTL seconds (default 3600) before eviction."
+    ),
+)
+async def get_research_job(job_id: str) -> DeepJobStatus:
+    await _deep_jobs_cleanup()
+    job = _deep_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Unknown job id '{job_id}' (expired or never existed)")
+    return DeepJobStatus(
+        job_id=job["job_id"],
+        status=job["status"],
+        query=job["query"],
+        created_at=job["created_at"],
+        progress=job["progress"],
+        result=job["result"],
+        error=job["error"],
+        finished_at=job["finished_at"],
+    )
 
 
 # --- Helpers ------------------------------------------------------------------

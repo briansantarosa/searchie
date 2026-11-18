@@ -24,9 +24,13 @@ Agents should send a JSON object containing a `sender` (the name of the calling 
 ### Single-URL reading
 
 Optional `mode` is `auto` (default), `research`, or `read`. In auto mode, a
-single absolute HTTP(S) URL routes to the existing Obscura → Jina scraper chain
-instead of financial analysis, search engines, or LLM compression. Jina is the
-fallback; disable it with `SEARCHIE_READ_ALLOW_JINA=0` for local-only reads.
+single absolute HTTP(S) URL routes to the existing Obscura → Jina →
+archive.today → Wayback scraper chain instead of financial analysis, search
+engines, or LLM compression. Jina is the first fallback; archived-copy
+scrapers are the last resort for bot-walled pages when both live scrapers
+fail (archive.today first — freshest for news — then the Wayback Machine).
+Disable Jina with `SEARCHIE_READ_ALLOW_JINA=0`, archive.today with
+`SEARCHIE_ALLOW_ARCHIVETODAY=0`, and Wayback with `SEARCHIE_ALLOW_WAYBACK=0`.
 `read` requires a URL; `research` forces the original pipeline. Mixed text plus
 a URL stays research.
 
@@ -41,7 +45,14 @@ via the existing Obscura → Jina scraper chain (with JavaScript rendering):
 - `page.content_chars`, `page.fetched_at` (Unix timestamp)
 - `critical_links`: requested URL
 - `meta.llm_used`: false; `meta.scraper_attempts`: per-scraper attempt results;
-  `meta.external_reader_used`: true when the Jina fallback ran; cache metadata
+  `meta.external_reader_used`: true when the Jina fallback ran; cache metadata.
+  When an archived copy produced the content, `page.scraper` is `archivetoday`
+  or `wayback` and `page.content` begins with a provenance note naming the
+  snapshot source and timestamp (archived copies may be older than the live
+  page; same-day bot-walled news is usually archived within hours). In read
+  mode a URL with no Wayback snapshot triggers an SPN2 on-demand capture when
+  configured (see README "SPN2 on-demand captures"); if the capture is still
+  running the error asks the caller to retry in a minute.
 
 Existing fact arrays remain empty in read mode. Clients must branch on `mode`
 and read `page.content`, not require `consolidated_facts` for success. On fetch
@@ -54,6 +65,63 @@ blocking guards its redirects and page subrequests. JavaScript rendering is
 available. PDF support and login handling are not provided in this
 implementation. See `howtouse.md` for the safety model, size limits, caching,
 configuration and limitations.
+
+### Deep research mode (`mode: "deep"`)
+
+Set `mode: "deep"` to run the iterative deep-research loop instead of the
+single-shot sweep (blocking; bounded by `SEARCHIE_TIMEOUT`, typically 5–15
+minutes). The response keeps every classic field (populated for backward
+compatibility) and adds:
+
+- `report_markdown` — the full cited report (markdown; `[N]` citations)
+- `report_title`, `summary` — title and 2–4 sentence executive summary
+- `open_gaps` — questions the research could not answer
+- `sources` — every source URL; index i is citation `[i+1]` (built
+  programmatically, never by the LLM)
+- `rounds_used`, `stop_reason` — loop telemetry
+- `meta.deep: true`, `meta.progress` — run snapshot
+
+Repeat deep queries are served instantly from the deep result cache
+(`meta.cached: true`).
+
+### Async deep-research jobs
+
+For long runs, use the job API instead of blocking `/chat`:
+
+- **`POST /research`** — same body as `/chat` plus optional `resume`
+  (a persisted run id, see below). Returns immediately:
+
+  ```json
+  {"job_id": "9b9a105ec353", "status": "queued", "poll": "/research/9b9a105ec353"}
+  ```
+
+- **`GET /research/{job_id}`** — poll:
+
+  ```json
+  {
+    "job_id": "9b9a105ec353",
+    "status": "running",          // queued | running | done | error
+    "query": "...",
+    "created_at": 1794120000.0,
+    "progress": {"round": 2, "max_rounds": 5, "facts": 28, "sources": 50,
+                  "urls_scraped": 24, "llm_calls": 10,
+                  "elapsed_seconds": 448.8, "done": false},
+    "result": null,               // full SearchieResponse payload when done
+    "error": null,                // set when status=error
+    "finished_at": null
+  }
+  ```
+
+- While `status` is `running`, poll again after 15–60s. When `done`,
+  `result` is the same shape as the deep `/chat` response (with
+  `report_markdown` etc.). Errors never throw HTTP 500 — they land in
+  `error` with `status: "error"`. Unknown/expired job ids return 404
+  (finished jobs are evicted after `SEARCHIE_DEEP_JOB_TTL`, 1h default).
+- **Crash resume:** every run persists its state to
+  `research_runs/<run_id>.json` after each round. `POST /research` with
+  `"resume": "<run_id>"` continues a crashed run; resuming a finished run
+  returns the stored report without any new research. Server jobs use their
+  `job_id` as `run_id`.
 
 ### Parameter Details:
 - **sender** (string): Required. Identifies the calling agent for logging and context tracking.

@@ -30,16 +30,22 @@ class TestEnvVarConfig(unittest.TestCase):
         self.assertEqual(m.MODEL_NAME, "qwen3.6:27b-q6-mtp")
 
     def test_default_base_url(self):
+        # 2026-09-29: default restored to the LAN ollama box. A prior
+        # "publish-grade scrub" briefly set this to localhost:8080, which is
+        # crowdsec on this machine, not an LLM server.
         self.assertEqual(m.OPENAI_BASE_URL, "http://localhost:8080/v1")
 
     def test_default_api_key_placeholder(self):
         self.assertEqual(m.OPENAI_API_KEY, "ollama")
 
-    def test_default_tavily_key_is_empty(self):
-        self.assertEqual(m.TAVILY_KEY, "")
+    def test_tavily_key_mirrors_env(self):
+        # The key binding reads os.environ at import, after .env is loaded by
+        # python-dotenv. Assert the binding (not emptiness) so this test
+        # passes both with and without a .env file present.
+        self.assertEqual(m.TAVILY_KEY, os.environ.get("TAVILY_API_KEY", ""))
 
-    def test_default_exa_key_is_empty(self):
-        self.assertEqual(m.EXA_KEY, "")
+    def test_exa_key_mirrors_env(self):
+        self.assertEqual(m.EXA_KEY, os.environ.get("EXA_API_KEY", ""))
 
 
 class TestAgentInit(unittest.TestCase):
@@ -248,10 +254,13 @@ class TestRunSweep(unittest.TestCase):
 
     def test_run_sweep_handles_empty_results(self):
         agent = m.MegaResearchSubAgent()
-        # No keys set; Wikipedia still works (no key needed), but Tavily/Exa skip.
-        async def go():
-            return await agent.run_sweep("Test")
-        result = self._run(go())
+        # Patch the module-level keys to "" for this test: a .env file with
+        # real keys must not turn this hermetic test into live Tavily/Exa
+        # API calls. Wikipedia still works (no key needed), Tavily/Exa skip.
+        with patch.object(m, "TAVILY_KEY", ""), patch.object(m, "EXA_KEY", ""):
+            async def go():
+                return await agent.run_sweep("Test")
+            result = self._run(go())
         # run_sweep now returns a 3-tuple: (payload, engine_status, discovered_urls)
         payload, engine_status, discovered_urls = result
         # The payload should still be a string with the standard header
@@ -326,11 +335,17 @@ class TestEngineRegistry(unittest.TestCase):
 
     def test_default_engines_registered(self):
         # F4: Obscura registers before Jina so it's the preferred scraper.
+        # F6: archive.today registers before Wayback — its crawlers index
+        # bot-walled news faster than the IA, so same-day captures land there
+        # first; Wayback stays last with the SPN2 on-demand capture rescue.
         self.assertEqual(
             [e.name for e in m.SEARCH_ENGINES],
             ["wikipedia", "tavily", "exa"],
         )
-        self.assertEqual([s.name for s in m.SCRAPERS], ["obscura", "jina"])
+        self.assertEqual(
+            [s.name for s in m.SCRAPERS],
+            ["obscura", "jina", "archivetoday", "wayback"],
+        )
 
     def test_register_search_engine_decorator(self):
         # A test-only engine that registers itself

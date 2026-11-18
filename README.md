@@ -2,12 +2,14 @@
 
 A specialized Research Sub-Agent that performs parallel multi-engine web search, deep scraping, and high-density data compression using a local LLM. Exposes a FastAPI endpoint for inter-agent communication.
 
+Two research modes: the classic **single-shot sweep** (one query → one compressed payload) and **deep research** (`mode: "deep"` / `POST /research`) — an iterative plan/search/extract/reflect loop that keeps chasing gaps until its sources are exhausted or budget caps fire, then writes a full cited report. Design: [deepplan.md](deepplan.md).
+
 ## What it does
 
 Given a research query, Searchie will:
 
 1. **Run multiple search engines in parallel** — Wikipedia (background), Tavily (curated web), Exa (neural concept search).
-2. **Deep-scrape the top URLs** via Obscura (local Rust headless browser, default) or Jina Reader (hosted markdown API, fallback). Returns clean markdown.
+2. **Deep-scrape the top URLs** via Obscura (local Rust headless browser, default), Jina Reader (hosted fallback), archive.today (fresh archived copies), or the Wayback Machine (archived copy, last resort). Returns clean markdown.
 3. **Compress everything** with a local LLM (Qwen-class by default) into a small JSON payload:
    ```json
    {
@@ -20,6 +22,8 @@ Given a research query, Searchie will:
 4. **Return** the payload to the calling agent for ingestion or further planning.
 
 There's also a fast-path for **financial queries** (e.g. "AAPL stock this month"): ticker detection runs first, yfinance pulls historical price data, and that context is fed into the LLM compression step.
+
+For questions that deserve more than one pass, **deep research mode** (`mode: "deep"` or `POST /research`) wraps the same sub-agent in an iterative controller: plan gap-driven queries → sweep → scrape only NEW URLs → extract facts with a global citation index → reflect — repeating until the reflector judges the topic covered or a budget cap fires, then a full markdown report. See [Deep research mode](#deep-research-mode).
 
 ## Architecture
 
@@ -52,6 +56,28 @@ session, shared result cache.
                           │  - parallelized yfinance fetch     │
                           │  - format context block            │
                           └────────────────────────────────────┘
+```
+
+Deep research mode (`mode: "deep"` / `POST /research`) wraps the same
+sub-agent in an iterative controller (`deep_research.py`):
+
+```
+┌──────────────────── DeepResearchController: one round ──────────────┐
+│ 1. LLM plans 2–4 gap-driven queries (never repeats an issued query) │
+│ 2. Engine sweep per query (discovery only, scrape_top=0)            │
+│ 3. Scrape best NEW urls only (visited-URL set; pool backfills       │
+│    across rounds; failures never retried)                           │
+│ 4. Incremental extractor → new facts w/ [N] citations against the   │
+│    global source index; corroboration counted across rounds         │
+│ 5. Reflector: sufficient? (advisory — mechanical caps are backstop) │
+└──────────────────────────┬──────────────────────────────────────────┘
+          ↑ repeat until a stop condition fires ↓
+   stop conditions: reflector sufficient · reflector dithering (2x
+   insufficient w/o new questions) · 2 factless rounds · max_rounds ·
+   max_seconds · max_llm_calls · max_urls · no new queries
+          ↓
+   full markdown report (programmatic source list; facts condensed
+   first when oversized) + state snapshot persisted to research_runs/
 ```
 
 The CLI (`python mega_research_sub_agent.py --topic "..."`) is preserved
@@ -118,7 +144,9 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 
 | Endpoint       | Method | Purpose                                                |
 | -------------- | ------ | ------------------------------------------------------ |
-| `/chat`        | POST   | Main research endpoint. Accepts `{sender, query, mode}`. A single http(s) URL query returns full page content (`mode: read`); other queries research (`mode: research`); force with `mode`. |
+| `/chat`        | POST   | Main research endpoint. Accepts `{sender, query, mode}`. A single http(s) URL query returns full page content (`mode: read`); other queries research (`mode: research`); `mode: deep` runs the iterative deep-research loop synchronously. |
+| `/research`    | POST   | Start an **async deep-research job**; returns `{job_id}` immediately. Accepts `{sender, query, resume?}`. Repeat queries are served instantly from the deep result cache. |
+| `/research/{job_id}` | GET | Poll a deep job: live progress while running, full report when done. |
 | `/health`      | GET    | Liveness probe. Always 200 if the process is up.       |
 | `/health/ready`| GET    | Readiness probe. Checks config (API keys, LLM URL).    |
 | `/health/probe`| GET    | Deep probe. Pings LLM + yfinance. 200/503.             |
@@ -129,8 +157,9 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 | Variable                     | Default                                  | Description                                          |
 | ---------------------------- | ---------------------------------------- | ---------------------------------------------------- |
 | `SEARCHIE_MODEL`            | `qwen3.6:27b-q6-mtp`                     | Model name to use for compression                   |
-| `OPENAI_BASE_URL`            | `http://localhost:8080/v1`                | OpenAI-compatible endpoint                          |
+| `OPENAI_BASE_URL`            | `http://localhost:8080/v1`            | OpenAI-compatible endpoint                          |
 | `OPENAI_API_KEY`             | `ollama`                                 | Placeholder is fine for local vLLM/llamacpp         |
+| `SEARCHIE_OPENAI_TIMEOUT`    | `240`                                    | Per-attempt Qwen/OpenAI-compatible request timeout (seconds) |
 | `TAVILY_API_KEY`             | *(empty)*                                | Tavily search API key. Engine skipped if empty.     |
 | `EXA_API_KEY`                | *(empty)*                                | Exa neural search API key. Engine skipped if empty.  |
 | `OBSCURA_BIN`                | `~/searchie/.bin/obscura`               | Path to local Obscura binary. Scraper auto-disables if missing/unexecutable. |
@@ -140,7 +169,17 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 | `SEARCHIE_PORT`             | `21000`                                  | Server bind port                                     |
 | `SEARCHIE_RATE_LIMIT_RPS`   | `1.0`                                    | Per-sender sustained request rate (req/s)            |
 | `SEARCHIE_RATE_LIMIT_BURST` | `5`                                      | Per-sender burst capacity                            |
-| `SEARCHIE_TIMEOUT`          | `240`                                    | Hard ceiling on sub-agent call (seconds)             |
+| `SEARCHIE_TIMEOUT`          | `1200`                                   | Hard ceiling on the entire research workflow (seconds) |
+| `SEARCHIE_DEEP_MAX_ROUNDS`  | `5`                                      | Deep mode: max research rounds per run |
+| `SEARCHIE_DEEP_MAX_SECONDS` | `900`                                    | Deep mode: wall-clock budget per run (keep below `SEARCHIE_TIMEOUT`) |
+| `SEARCHIE_DEEP_MAX_LLM_CALLS` | `40`                                   | Deep mode: max LLM calls per run (plan/extract/reflect/condense/report) |
+| `SEARCHIE_DEEP_MAX_URLS`    | `30`                                     | Deep mode: max URLs deep-scraped per run |
+| `SEARCHIE_DEEP_QUERIES_PER_ROUND` | `3`                                | Deep mode: queries the planner proposes per round |
+| `SEARCHIE_DEEP_SCRAPES_PER_ROUND` | `4`                                | Deep mode: max URLs scraped per round |
+| `SEARCHIE_DEEP_PERSIST`     | `1`                                      | Deep mode: persist run state to `research_runs/` after each round (0=off) |
+| `SEARCHIE_DEEP_RUN_DIR`     | `<project>/research_runs`                | Deep mode: where run snapshots are written |
+| `SEARCHIE_DEEP_JOB_TTL`     | `3600`                                   | Deep jobs: how long finished job records stay pollable (seconds) |
+| `SEARCHIE_DEEP_JOB_MAX`     | `200`                                    | Deep jobs: max job records before oldest finished are evicted |
 | `SEARCHIE_CACHE_TTL`        | `3600`                                   | TTL for the in-memory result cache (seconds, 0=off) |
 | `SEARCHIE_CACHE_MAX_SIZE`   | `1024`                                   | Max entries in the result cache (oldest evicted)     |
 | `SEARCHIE_READ_TIMEOUT`     | `60`                                     | Direct URL read deadline (seconds)                   |
@@ -180,10 +219,10 @@ done
 .venv/bin/python tests/test_server.py
 ```
 
-123 tests total, all run in <5s for the unit tests. The 5 integration tests in
-`tests/test_server.py` (TestQueryCache + TestAgentSingleton) hit the live
-`/chat` endpoint and require a reachable LLM + Wikipedia + Obscura binary;
-they take ~4 minutes combined when run sequentially.
+376 tests total across 8 files (unit tests run in well under 10s; the live
+integration tests in `tests/test_server.py` hit the real LLM, Wikipedia and
+Obscura and take a few minutes). The deep-research controller is fully
+unit-tested with fake LLM/engine doubles (`tests/test_deep_research.py`).
 
 ## Troubleshooting
 
@@ -202,9 +241,9 @@ unset PYTHONPATH
 ```
 
 ### "Search timed out (Ns)" response
-The sub-agent subprocess exceeded `SEARCHIE_TIMEOUT` (default 240s). Either increase the timeout:
+The entire workflow exceeded `SEARCHIE_TIMEOUT` (default 1200s). Qwen compression calls have a separate per-attempt `SEARCHIE_OPENAI_TIMEOUT` (default 240s). Increase the relevant limit if needed:
 ```bash
-SEARCHIE_TIMEOUT=600 .venv/bin/python server.py
+SEARCHIE_TIMEOUT=1800 SEARCHIE_OPENAI_TIMEOUT=360 .venv/bin/python server.py
 ```
 …or check whether the LLM endpoint is reachable. Hit `/health/probe` to verify.
 
@@ -229,10 +268,13 @@ The local model returned something the parser couldn't handle. Check the `raw_fa
 
 ```
 searchie/
-├── server.py                       # FastAPI entry point
+├── server.py                       # FastAPI entry point (+ deep job endpoints)
 ├── mega_research_sub_agent.py      # CLI / library — research loop + engine registry
+├── deep_research.py                # Deep-research controller (iterative loop + CLI)
+├── deepplan.md                     # Deep-mode design doc + implementation chunks
 ├── financial_data.py               # yfinance + ticker detection
 ├── searchie_utils.py              # Shared: JSON extraction, key normalization
+├── research_runs/                  # Deep-run state snapshots (gitignored)
 ├── requirements.txt                # Pinned dependencies
 ├── .env.example                    # Env var template (copy to .env)
 ├── .gitignore
@@ -241,10 +283,101 @@ searchie/
 ├── tests/
 │   ├── test_searchie_utils.py     # 25 tests
 │   ├── test_financial_data.py      # 19 tests
-│   ├── test_server.py              # 28 tests
-│   └── test_mega_research_sub_agent.py  # 34 tests
+│   ├── test_server.py              # 160 tests
+│   ├── test_deep_research.py      # 52 tests
+│   ├── test_mega_research_sub_agent.py  # 51 tests
+│   ├── test_page_reader.py         # 15 tests
+│   ├── test_archive_today_scraper.py    # 19 tests
+│   └── test_wayback_scraper.py     # 35 tests
 └── .venv/                          # Local Python venv (gitignored)
 ```
+
+## Deep research mode
+
+Single-shot sweeps compress everything into 5–7 facts. When a question needs
+breadth and follow-up, deep research mode runs an **iterative loop** that
+keeps searching as it learns:
+
+1. **Plan** — the LLM sees a summary of what's already known (never the raw
+   transcript) plus the list of already-issued queries, and proposes 2–4
+   gap-driven queries.
+2. **Sweep** — each query fans out to the engines (discovery only; scraping
+   happens once, centrally).
+3. **Scrape** — only NEW urls are scraped, capped per round and per run.
+   Discovered-but-unscraped URLs pool across rounds; failures are never
+   retried.
+4. **Extract** — an incremental extractor pulls only facts *not already
+   known*, each tied to the permanent global citation index. Repeat facts
+   bump a corroboration count instead of duplicating.
+5. **Reflect** — the LLM judges whether the topic is covered (advisory;
+   mechanical budget caps are the real backstop). Its missing questions seed
+   the next round's planning.
+
+The loop stops on: reflector *sufficient*, reflector dithering (2x
+insufficient with no new questions), 2 consecutive factless rounds, no new
+queries, or any budget cap (`SEARCHIE_DEEP_MAX_ROUNDS`, `MAX_SECONDS`,
+`MAX_LLM_CALLS`, `MAX_URLS`). Whatever stops it, a report is always written —
+with a mechanical fallback report if even the report LLM call fails.
+
+### Using it
+
+Synchronous (blocking, bounded by `SEARCHIE_TIMEOUT`):
+
+```bash
+curl -s -X POST http://localhost:21000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"sender":"my-agent","query":"solid-state battery commercialization 2026","mode":"deep"}'
+```
+
+Async (recommended — runs take minutes):
+
+```bash
+# Kick off a job
+JOB=$(curl -s -X POST http://localhost:21000/research \
+  -H "Content-Type: application/json" \
+  -d '{"sender":"my-agent","query":"solid-state battery commercialization 2026"}' \
+  | jq -r .job_id)
+
+# Poll: live progress (round, facts, sources) then the full result
+curl -s http://localhost:21000/research/$JOB | jq .status,.progress
+```
+
+CLI (standalone, no server):
+
+```bash
+.venv/bin/python deep_research.py --topic "..." --max-rounds 3
+.venv/bin/python deep_research.py --topic "..." --resume research_runs/<run_id>.json
+```
+
+### Deep-mode response fields
+
+Everything the classic response has, plus:
+
+| Field              | Meaning                                                       |
+|--------------------|---------------------------------------------------------------|
+| `report_markdown`  | The full report; every claim cited `[N]`                      |
+| `report_title`, `summary`, `open_gaps` | Report metadata                           |
+| `sources`          | All source URLs; index i = citation `[i+1]` (programmatic — never LLM-generated) |
+| `rounds_used`, `stop_reason` | Loop telemetry                                      |
+| `consolidated_facts`, `contradictions_or_anomalies`, `critical_links` | Populated for backward compatibility with existing consumers |
+
+The `GET /research/{job_id}` `result` is the same payload; while running,
+`progress` carries a live snapshot (`round`, `facts`, `sources`,
+`urls_scraped`, `llm_calls`, `elapsed_seconds`).
+
+### Persistence, resume, caching
+
+- Every run writes `research_runs/<run_id>.json` after each round. Server
+  jobs use their `job_id` as `run_id`.
+- `--resume <file>` (CLI) or `{"resume": "<run_id>"}` on `POST /research`
+  continues a crashed run from its snapshot; resuming a finished run returns
+  the stored report with zero new LLM/engine calls.
+- Finished deep results land in the result cache under
+  `sender|query|deep`, so repeating the same deep query is answered
+  instantly (`meta.cached: true`).
+- Job records poll for `SEARCHIE_DEEP_JOB_TTL` (1h default) after finishing.
+  Job registry and result cache are in-memory: a server restart clears them,
+  but the disk snapshots survive — `resume` is the recovery path.
 
 ## Search engines and scrapers
 
@@ -267,17 +400,43 @@ reported as `status="skipped"` in the response's `meta.engines`.
 
 ### Scrapers
 
-The deep-scrape phase uses the **first enabled scraper** in registry
-order. Obscura is registered before Jina, so when the Obscura binary is
-present Obscura runs and Jina is bypassed. When Obscura isn't installed
-the scraper auto-disables and Jina takes over (provided
-`JINA_API_KEY` is set; otherwise the sweep skips the deep-scrape phase
-entirely).
+The deep-scrape phase walks the enabled scrapers in registry order and
+uses the first one that returns usable content (F3 fallback chain).
+Obscura is registered before Jina; archive.today comes before Wayback
+(its crawlers index bot-walled news faster than the IA, so same-day
+captures land there first), and Wayback is last, so the chain is
+**Obscura → Jina → archive.today → Wayback**. When the Obscura binary
+isn't installed it auto-disables and Jina takes over (provided
+`JINA_API_KEY` is set). The archived-copy scrapers only fire when the
+live-page scrapers fail — e.g. bot-walled domains like Reuters that
+CAPTCHA-gate Obscura and r.jina.ai alike.
 
 | Scraper  | Env var (or path) | Auth          | Notes |
 |----------|-------------------|---------------|-------|
 | Obscura  | `OBSCURA_BIN`     | none (local)  | Rust headless browser. ~85ms page loads, JS rendered, optional `--stealth` for bot-protected sources. |
 | Jina     | `JINA_API_KEY`    | API key in URL| Hosted markdown API. Used as fallback when Obscura is missing. |
+| archive.today | `SEARCHIE_ALLOW_ARCHIVETODAY` | none | Unofficial `/newest/<url>` API on the archive.ph/archive.today mirrors. Fresher than the IA for news; its own bot-guard CAPTCHAs aggressively (IP-reputation dependent) and failures fall through honestly. |
+| Wayback  | `SEARCHIE_ALLOW_WAYBACK` | none   | Internet Archive copy via the CDX API. Last resort; prepends a provenance note with the snapshot timestamp. **SPN2 rescue**: in read mode with S3 keys configured, a URL with no snapshot at all triggers an on-demand capture (see below). |
+
+### SPN2 on-demand captures (read mode only)
+
+When a *page read* reaches Wayback and the CDX API shows no snapshot at
+all, Searchie can ask the Internet Archive to capture the page right now
+([Save Page Now 2](https://archive.org/account/s3.php)). It needs free
+archive.org S3 keys (`SPN_ACCESS_KEY`/`SPN_SECRET_KEY`); without keys the
+rescue is inert. The capture is polled for up to `SPN_CAPTURE_WAIT`
+seconds (default 20): if it completes, the fresh snapshot is read
+immediately; if it is still running, the error message says to retry in
+a minute — the capture persists server-side, so the second read
+succeeds. Research sweeps never trigger captures (side effects belong to
+explicit page reads only), and targets can refuse the IA fetcher (Reuters
+401s it) — those failures surface SPN2's own message honestly.
+
+Bot-wall challenge interstitials (Jina's CAPTCHA stub, Obscura's rendered
+Cloudflare challenge page) are classified as failures, not content, so the
+chain keeps falling through to the next scraper. The classifier matches only
+known scraper/CDN-authored marker strings in short bodies — no general
+content-length heuristics.
 
 Install Obscura:
 

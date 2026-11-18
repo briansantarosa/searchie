@@ -8,6 +8,13 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+
+# Make the parent searchie dir importable (same bootstrap as the other
+# test modules — needed when running `python tests/test_page_reader.py`
+# directly from the searchie root).
+import sys as _sys
+_sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import page_reader as pr
 import server
 import searchie_utils
