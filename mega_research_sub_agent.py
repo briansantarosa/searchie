@@ -4,9 +4,12 @@ import json
 import re
 import argparse
 import asyncio
+import shutil
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
+from typing import Callable, Optional, Protocol
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 import aiohttp
 import wikipediaapi
 import logging
@@ -45,11 +48,29 @@ from scraper_output import (
 
 # --- Configuration & Setup ---
 # All sensitive values come from environment variables. See .env.example.
-# Defaults are non-secret placeholders so the script can still load when keys
-# are missing — the affected engines will simply be skipped with a warning.
-MODEL_NAME = os.environ.get("SEARCHIE_MODEL", "qwen3.6:27b-q6-mtp")
-OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "http://localhost:8080/v1")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "ollama")  # vLLM/llamacpp proxy accepts any string
+
+
+def _required_env(name: str) -> str:
+    """Fetch a required env var; fail loudly (and early) when missing.
+
+    2026-11-26: the LLM-identity config no longer ships code fallbacks —
+    the old defaults (qwen3.6 @ localhost:8080) predated the house endpoint
+    and could silently point a fresh checkout at nothing. Missing config is
+    a startup error, not a surprise.
+    """
+    val = os.environ.get(name, "").strip()
+    if not val:
+        raise RuntimeError(
+            f"Missing required environment variable {name}. Searchie ships no "
+            "fallback LLM config — set it in .env (copy .env.example) or in "
+            "the environment, then restart."
+        )
+    return val
+
+
+MODEL_NAME = _required_env("SEARCHIE_MODEL")
+OPENAI_BASE_URL = _required_env("OPENAI_BASE_URL")
+OPENAI_API_KEY = _required_env("OPENAI_API_KEY")  # any string; local proxies accept all
 TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")
 EXA_KEY = os.environ.get("EXA_API_KEY", "")
 
@@ -150,11 +171,16 @@ class EngineResult:
         status:      One of "ok" | "no_match" | "empty" | "failed" | "error"
                      | "skipped". The engine sets this itself so the
                      caller doesn't have to infer it.
+        hits:        P1.3 (2026-11-25): structured web hits for engines that
+                     return them ({title, url, snippet, published} each), so
+                     run_sweep can render clean per-hit blocks with global
+                     [N] citation indices instead of Python dict reprs.
     """
     name: str
     urls: list[str] = field(default_factory=list)
     raw_text: str = ""
     status: str = "ok"
+    hits: list[dict] = field(default_factory=list)
 
 
 class SearchEngine:
@@ -180,6 +206,10 @@ class Scraper:
     Subclasses must set `name` and implement `async scrape()`. Returns
     the body text on success, or a string starting with "Failed to scrape"
     on failure (so the caller can distinguish errors from short bodies).
+
+    D1.2 (2026-11-25): `focus` optionally carries the research topic (plus
+    deep-mode round queries) so excerpting can rank page windows by topic
+    relevance instead of position. Read mode (full=True) ignores it.
     """
     name: str = ""
 
@@ -212,6 +242,20 @@ def register_scraper(cls):
 # --- Engine implementations --------------------------------------------------
 
 
+# D3.2 (2026-11-25): boolean/operative queries are article-title lookups the
+# MediaWiki API can't serve — they burned a 6s+ exact-lookup + 3-hit search
+# per round for a guaranteed no_match. Deep-mode planners now generate crisp
+# 5-10 word queries, so this gate mainly shields single-shot user queries.
+def _query_is_operator_search(topic: str) -> bool:
+    """True for queries Wikipedia's API can't usefully serve."""
+    topic = topic or ""
+    if "site:" in topic.lower():
+        return True
+    if re.search(r"\bor\b", topic, re.I):
+        return True
+    return len(topic.split()) > 12
+
+
 @register_search_engine
 class WikipediaEngine(SearchEngine):
     """Background text from Wikipedia. Always enabled (no API key needed).
@@ -230,6 +274,10 @@ class WikipediaEngine(SearchEngine):
     name = "wikipedia"
 
     async def search(self, session: aiohttp.ClientSession, topic: str) -> EngineResult:
+        # D3.2: skip boolean/operative queries outright.
+        if _query_is_operator_search(topic):
+            logger.info("[Sub-Agent] Skipping Wikipedia for operator/boolean query: %s", topic[:80])
+            return EngineResult(name=self.name, urls=[], raw_text="", status="skipped")
         logger.info("[Sub-Agent] Querying Wikipedia API for topic: %s", topic)
         loop = asyncio.get_event_loop()
         def sync_wiki():
@@ -242,7 +290,7 @@ class WikipediaEngine(SearchEngine):
                 page = wiki.page(topic)
                 if page.exists():
                     logger.debug("[Sub-Agent] Wikipedia exact match: %s", page.fullurl)
-                    return page.summary[:2000], page.fullurl, "ok"
+                    return page.summary[:2000], page.fullurl, "ok", page.title
 
                 # 2) Search fallback — first hit with a usable summary.
                 # wikipediaapi 0.15.x: signature is `search(query, limit=...)`
@@ -256,21 +304,96 @@ class WikipediaEngine(SearchEngine):
                             "[Sub-Agent] Wikipedia search fallback for %r -> %s",
                             topic, hit_page.fullurl,
                         )
-                        return hit_page.summary[:2000], hit_page.fullurl, "ok"
+                        return hit_page.summary[:2000], hit_page.fullurl, "ok", hit_page.title
 
                 logger.warning("[Sub-Agent] No Wikipedia match for: %s", topic)
-                return "No Wikipedia match found.", "", "no_match"
+                return "No Wikipedia match found.", "", "no_match", ""
             except Exception as e:
                 logger.error("[Sub-Agent] Wikipedia error: %s", str(e))
-                return f"Wikipedia error: {e}", "", "error"
+                return f"Wikipedia error: {e}", "", "error", ""
 
-        summary, url, status = await loop.run_in_executor(None, sync_wiki)
+        summary, url, status, page_title = await loop.run_in_executor(None, sync_wiki)
+        # D2.1: emit the summary as a structured hit so Deep Research gets
+        # Wikipedia's clean MediaWiki text WITHOUT spending a scrape slot on
+        # the page (the controller feeds hit snippets into extraction
+        # directly). Snippet keeps the full 2K summary — this is the payload
+        # rendering path for single-shot sweeps too.
+        hits = (
+            [{"title": page_title, "url": url, "snippet": summary[:2000], "published": ""}]
+            if url and status == "ok" and summary
+            else []
+        )
         return EngineResult(
             name=self.name,
             urls=[url] if url else [],
-            raw_text=summary,
+            raw_text="",
             status=status,
+            hits=hits,
         )
+
+
+# --- P3.1: recency detection + engine time filters (roadmap D4, 2026-11-25) --
+
+# Recency words in the query map to a lookback window (days). Deliberately
+# wide: a time filter shrinks the candidate corpus, so erring wide preserves
+# recall — "latest" maps to 90 days, not 7. Live 2026-11-25: the "latest
+# frontier LLMs" query class only worked because the caller hand-packed the
+# date into the query text.
+_RECENCY_PATTERNS: list[tuple[re.Pattern, int]] = [
+    (re.compile(r"\b(today|breaking|just (?:been )?(?:released|announced|shipped)|right now|as of (?:today|now))\b", re.I), 7),
+    (re.compile(r"\b(this week|past week|last week|this month|past month|last month|days ago)\b", re.I), 14),
+    (re.compile(r"\b(latest|newest|recent|recently|fresh)\b", re.I), 90),
+    (re.compile(r"\b(this year|past year|last year|202[5-9])\b", re.I), 365),
+]
+
+
+def _recency_days(topic: str) -> Optional[int]:
+    """Lookback window in days when the query asks for recent material."""
+    for pattern, days in _RECENCY_PATTERNS:
+        if pattern.search(topic):
+            return days
+    return None
+
+
+def _tavily_time_range(days: int) -> str:
+    """Map a day-window to Tavily's coarse time_range buckets."""
+    if days <= 2:
+        return "day"
+    if days <= 14:
+        return "week"
+    if days <= 60:
+        return "month"
+    return "year"
+
+
+def _exa_start_published_date(days: int) -> str:
+    """ISO startPublishedDate cutoff for Exa, `days` back from now (UTC)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    return cutoff.strftime("%Y-%m-%dT00:00:00.000Z")
+
+
+def _clean_hit(hit: dict) -> dict:
+    """Normalize one engine hit into {title, url, snippet, published} (P1.3).
+
+    Replaces the old raw_text=str(results) path — Python dict reprs wasted
+    prompt tokens and hid publication dates from the compressor.
+    """
+    title = " ".join(str(hit.get("title") or "").split())
+    snippet = ""
+    for key in ("content", "highlights", "text", "snippet"):
+        val = hit.get(key)
+        if isinstance(val, list):  # Exa highlights
+            val = " \u2026 ".join(str(x) for x in val[:2])
+        if val:
+            snippet = " ".join(str(val).split())
+            break
+    published = str(hit.get("published_date") or hit.get("publishedDate") or "").strip()
+    return {
+        "title": title,
+        "url": str(hit.get("url") or ""),
+        "snippet": snippet[:400],
+        "published": published,
+    }
 
 
 @register_search_engine
@@ -285,20 +408,30 @@ class TavilyEngine(SearchEngine):
     async def search(self, session: aiohttp.ClientSession, topic: str) -> EngineResult:
         logger.info("[Sub-Agent] Querying Tavily AI for topic: %s", topic)
         url = "https://api.tavily.com/search"
-        payload = {"api_key": TAVILY_KEY, "query": topic, "search_depth": "basic", "max_results": 3}
+        # D3.2 (2026-11-25): 5 results instead of 3 — Tavily's basic search
+        # costs the same 1 API credit either way, so this is 67% more Tavily
+        # candidates for free (deep selection picks the best of them).
+        payload = {"api_key": TAVILY_KEY, "query": topic, "search_depth": "basic", "max_results": 5}
+        # P3.1/D4: recency words in the topic map to a time_range filter.
+        recency = _recency_days(topic)
+        if recency:
+            payload["time_range"] = _tavily_time_range(recency)
+            logger.info("[Sub-Agent] Tavily time_range=%s (recency %dd)", payload["time_range"], recency)
 
         async def _do_request() -> EngineResult:
             async with session.post(url, json=payload, timeout=10) as resp:
                 resp.raise_for_status()
                 data = await resp.json()
-                results = data.get("results", [])
-                urls = [r["url"] for r in results if "url" in r]
+                results = [r for r in data.get("results", []) if isinstance(r, dict) and r.get("url")]
+                urls = [r["url"] for r in results]
+                hits = [_clean_hit(r) for r in results]
                 logger.debug("[Sub-Agent] Tavily returned %d URLs", len(urls))
                 return EngineResult(
                     name=self.name,
                     urls=urls,
-                    raw_text=str(results),
+                    raw_text="",
                     status="ok" if urls else "empty",
+                    hits=hits,
                 )
 
         try:
@@ -332,19 +465,26 @@ class ExaEngine(SearchEngine):
             "num_results": 5,
             "contents": {"highlights": True},
         }
+        # P3.1/D4: recency words in the topic map to a published-date cutoff.
+        recency = _recency_days(topic)
+        if recency:
+            payload["startPublishedDate"] = _exa_start_published_date(recency)
+            logger.info("[Sub-Agent] Exa startPublishedDate=%s (recency %dd)", payload["startPublishedDate"], recency)
 
         async def _do_request() -> EngineResult:
             async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
                 resp.raise_for_status()
                 data = await resp.json()
-                results = data.get("results", [])
-                urls = [r["url"] for r in results if "url" in r]
+                results = [r for r in data.get("results", []) if isinstance(r, dict) and r.get("url")]
+                urls = [r["url"] for r in results]
+                hits = [_clean_hit(r) for r in results]
                 logger.debug("[Sub-Agent] Exa returned %d URLs", len(urls))
                 return EngineResult(
                     name=self.name,
                     urls=urls,
-                    raw_text=str(results),
+                    raw_text="",
                     status="ok" if urls else "empty",
+                    hits=hits,
                 )
 
         try:
@@ -359,9 +499,330 @@ class ExaEngine(SearchEngine):
             return EngineResult(name=self.name, urls=[], raw_text=f"Exa failed: {e}", status="failed")
 
 
+# --- D1/D2 shared helpers (2026-11-25): canonical URLs, focus excerpts -------
+
+# Research-mode excerpt budget before P4: research scrapes returned a blind
+# body[:3000] slice of raw `--dump markdown` — for PMC papers the first 3000
+# chars are the .gov security banner + NIH notice + NCBI nav bar (live:
+# PMC6353652's title didn't appear until char ~4600; the en-bloc benchmark
+# table sits at char ~56K). 0 facts extracted from 24 scrapes.
+
+_DEFAULT_SCRAPE_MAX_BYTES = 2097152
+
+# The rendered-HTML intermediate Obscura now emits in ALL modes is bigger
+# than the markdown it becomes. page_reader pins this env var for read mode;
+# research/deep callers (which don't pass max_bytes) get the same budget here
+# — one env var, one source of truth.
+OBSCURA_MAX_HTML_BYTES = max(1, int(os.environ.get("SEARCHIE_READ_MAX_HTML_BYTES", str(8 * 1024 * 1024))))
+
+# D2.2: URL canonicalization. Engines routinely return 2-4 shapes of the same
+# document (arXiv /abs/X, /pdf/X, /html/X; GitHub case variants; news URLs
+# carrying utm_* params) and deep research used to spend a scrape slot per
+# variant. Canonicalize BEFORE dedup everywhere.
+_TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "gclid", "fbclid", "mc_cid", "mc_eid", "igshid", "si",
+    "ref", "ref_src", "cmpid", "spm",
+}
+_ARXIV_ID_PATH_RE = re.compile(r"^/(?:abs|pdf|html)/(\d{4}\.\d{4,5})(?:v\d+)?/?$")
+
+
+def _canonicalize_url(url: str) -> str:
+    """Canonical form for dedup and citation display (D2.2, 2026-11-25).
+
+    - lowercase scheme + host (GitHub owner/repo segments too — case-insensitive there)
+    - strip the fragment and known tracking params
+    - arXiv /abs/, /pdf/, /html/ variants of one paper collapse to
+      arxiv.org/abs/<id> (the arXiv page links the others; the scrape chain
+      upgrades to the full-text HTML form when fetching)
+    """
+    url = (url or "").strip()
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return url
+    if not parts.scheme or not host:
+        return url
+    path = parts.path
+    if host == "arxiv.org" or host.endswith(".arxiv.org"):
+        m = _ARXIV_ID_PATH_RE.match(path)
+        if m:
+            return f"https://arxiv.org/abs/{m.group(1)}"
+    if host == "github.com":
+        segs = [s for s in path.split("/") if s]
+        if len(segs) >= 2:
+            segs[0] = segs[0].lower()
+            segs[1] = segs[1].lower()
+            path = "/" + "/".join(segs)
+            if len(segs) == 2:
+                path += "/"
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _TRACKING_PARAMS
+    ]
+    return urlunsplit((parts.scheme.lower(), host, path, urlencode(kept), ""))
+
+
+def _host_of(url: str) -> str:
+    """Lowercased hostname of a URL ("" on parse failure)."""
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+# D1.2: focus-token excerpting. Stopwords are dropped so "the" can't make
+# every chunk tie at the same count.
+_FOCUS_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "has", "have", "had", "not", "but", "all", "can", "may", "will", "would",
+    "could", "should", "into", "about", "over", "under", "out", "per", "via",
+    "its", "our", "your", "their", "them", "then", "than", "when", "what",
+    "which", "who", "how", "why", "where", "while", "also", "more", "most",
+    "very", "just", "only", "some", "any", "one", "two", "new", "off", "own",
+    "same", "too", "use", "used", "using", "each", "both", "between",
+    "against", "during", "before", "after", "above", "below", "does", "did",
+    "done", "being", "been", "because",
+}
+
+
+def _focus_tokens(text: str) -> set:
+    """Lowercased content words of a focus string (topic + queries)."""
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+        if w not in _FOCUS_STOPWORDS
+    }
+
+
+def _focused_excerpt(body: str, focus: Optional[str], *, head: int = 4000,
+                     window: int = 2000, windows: int = 2) -> str:
+    """Head + topic-relevant windows for long bodies (D1.2, 2026-11-25).
+
+    Keep the first `head` chars (title / abstract / lede) plus the top
+    `windows` non-overlapping `window`-char chunks from the remainder, scored
+    by keyword overlap with the caller's focus (topic + round queries + open
+    questions). Pure Python, no embeddings. Bodies at or below
+    head + windows*window pass through whole — pages that fit stay intact.
+    No focus (empty token set) degrades to a plain front slice.
+    """
+    if len(body) <= head + window * windows:
+        return body
+    tokens = _focus_tokens(focus or "")
+    if not tokens:
+        return body[: head + window * windows]
+    tail = body[head:]
+    chunks = [tail[i : i + window] for i in range(0, len(tail), window)][:64]
+
+    def _score(chunk: str) -> int:
+        low = chunk.lower()
+        return sum(low.count(t) for t in tokens)
+
+    order = sorted(range(len(chunks)), key=lambda i: (-_score(chunks[i]), i))
+    picked = sorted(order[:windows])
+    parts = [body[:head]]
+    for i in picked:
+        parts.append("[...]\n" + chunks[i])
+    return "\n\n".join(parts)
+
+
+# D2.2: raw-text fast paths. github.com/<o>/<r>/blob/<ref>/<path> renders
+# ~250KB of UI chrome through a headless browser; raw.githubusercontent.com
+# is the bare file in milliseconds. Same shape for huggingface.co /blob/.
+_GH_BLOB_RE = re.compile(r"^/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
+
+
+def _raw_text_rewrite(url: str) -> Optional[str]:
+    """GitHub / Hugging Face blob URL -> raw-text endpoint, or None."""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    m = _GH_BLOB_RE.match(parts.path or "")
+    if not m:
+        return None
+    if host == "github.com":
+        return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}/{m.group(4)}"
+    if host == "huggingface.co":
+        return f"https://huggingface.co/{m.group(1)}/{m.group(2)}/raw/{m.group(3)}/{m.group(4)}"
+    return None
+
+
+def _is_paper_url(url: str) -> bool:
+    """True for .pdf files and arXiv abstract/PDF/HTML pages (PdfScraper pool)."""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if (parts.path or "").lower().endswith(".pdf"):
+        return True
+    return host == "arxiv.org" or host.endswith(".arxiv.org")
+
+
+# D2.1: host-level bot-wall memory — these error fragments mark a failure as
+# "the site refused us", which is sticky per host (unlike timeouts, which are
+# per-page luck).
+_BOTWALLISH_RE = re.compile(
+    r"bot-wall|captcha|cloudflare|challenge|forbidden|\b403\b|\b429\b|\b401\b", re.I
+)
+
+# D2.2: raw-text + PDF fast-path scrapers. Registered BEFORE Obscura so cheap
+# exact-format fetches win the chain. Both self-degrade to a fast ValueError
+# for URLs outside their format, so chain timing for ordinary pages is
+# unchanged.
+_RAW_TEXT_MAX = max(1, int(os.environ.get("SEARCHIE_RAW_TEXT_MAX_BYTES", str(4 * 1024 * 1024))))
+PDF_BINARY_CAP = max(1, int(os.environ.get("SEARCHIE_PDF_MAX_BYTES", str(10 * 1024 * 1024))))
+PDF_TEXT_BIN = shutil.which("pdftotext")
+PDF_HARD_CEILING = 25.0
+
+
+@register_scraper
+class RawFileScraper(Scraper):
+    """GitHub / Hugging Face blob pages fetched as raw text (D2.2, 2026-11-25).
+
+    github.com/<o>/<r>/blob/<ref>/<path> -> raw.githubusercontent.com/...
+    huggingface.co/<ns>/<r>/blob/<rev>/<path> -> huggingface.co/.../raw/...
+
+    No browser, no chrome. Non-rewritable URLs raise immediately so the
+    chain moves on (this scraper is a fast no-op for ordinary pages).
+    """
+    name = "rawfile"
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    async def scrape(self, session: aiohttp.ClientSession, url: str, *,
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
+        # Chain convention (like Obscura/Jina): failures are RETURNED as
+        # "Failed to scrape ..." strings, never raised. The not-my-format
+        # case lands here too — a fast no-op for the next scraper.
+        try:
+            raw_url = _raw_text_rewrite(url)
+            if not raw_url:
+                raise ValueError("not a raw-text URL (github/huggingface blob only)")
+
+            async with session.get(raw_url, timeout=20) as resp:
+                resp.raise_for_status()
+                data = await read_bounded(resp.content, _RAW_TEXT_MAX)
+            text = data.decode("utf-8", errors="replace")
+            if not text.strip() or text.lstrip()[:1] == "<":
+                # empty file, or an HTML error page served with HTTP 200
+                raise ValueError("raw endpoint returned no text content")
+            return text if full else _focused_excerpt(text, focus)
+        except Exception as e:  # noqa: BLE001 — scraper-chain failure convention
+            logger.error("[Sub-Agent] Failed to scrape %s via rawfile: %s", url, e)
+            return f"Failed to scrape {url}: {e}"
+
+
+@register_scraper
+class PdfScraper(Scraper):
+    """PDF / arXiv pages fetched and extracted locally (D2.2, 2026-11-25).
+
+    Headless browsers render PDFs as an empty <embed> — every PDF scrape in
+    the historical deep runs was a wasted 30-50s failure chain. This scraper:
+
+    - arXiv abs/pdf/html URLs: fetches arxiv.org/html/<id> first (native
+      full-text HTML on most 2024+ papers), cleaned through the shared
+      pipeline; on any miss falls through to the PDF path below.
+    - .pdf URLs: downloads (bounded), pipes through /usr/bin/pdftotext (no
+      new Python deps, fully local), returns plain text.
+
+    Non-PDF/non-arXiv URLs raise immediately (fast no-op in the chain).
+    """
+    name = "pdf"
+
+    @property
+    def enabled(self) -> bool:
+        return bool(PDF_TEXT_BIN)
+
+    async def scrape(self, session: aiohttp.ClientSession, url: str, *,
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
+        # Chain convention (like Obscura/Jina): failures are RETURNED as
+        # "Failed to scrape ..." strings, never raised. The not-my-format
+        # case lands here too — a fast no-op for the next scraper.
+        try:
+            if not _is_paper_url(url):
+                raise ValueError("not a PDF or arXiv URL")
+
+            pdf_url = url
+            if _host_of(url).endswith("arxiv.org"):
+                m = _ARXIV_ID_PATH_RE.match(urlsplit(url).path or "")
+                if m:
+                    text = await self._fetch_arxiv_html(session, f"https://arxiv.org/html/{m.group(1)}")
+                    if text:
+                        return text if full else _focused_excerpt(text, focus)
+                    # No native HTML (older papers): extract the PDF instead.
+                    pdf_url = f"https://arxiv.org/pdf/{m.group(1)}"
+            raw = await self._fetch_pdf(session, pdf_url)
+            text = await self._pdftotext(raw)
+            return text if full else _focused_excerpt(text, focus)
+        except Exception as e:  # noqa: BLE001 — scraper-chain failure convention
+            logger.error("[Sub-Agent] Failed to scrape %s via pdf: %s", url, e)
+            return f"Failed to scrape {url}: {e}"
+
+    async def _fetch_arxiv_html(self, session: aiohttp.ClientSession,
+                                html_url: str) -> Optional[str]:
+        """Fetch + clean arXiv's native full-text HTML; None when unavailable."""
+        try:
+            async with session.get(html_url, timeout=20) as resp:
+                if resp.status != 200:
+                    return None
+                if "html" not in resp.headers.get("Content-Type", "").lower():
+                    return None
+                data = await read_bounded(resp.content, _RAW_TEXT_MAX)
+        except Exception:  # noqa: BLE001 — any miss falls through to the PDF
+            return None
+        text = _clean_html_to_markdown(data.decode("utf-8", errors="replace"),
+                                       thin_fallback_to_document=True)
+        return text if len(text) >= 200 else None
+
+    async def _fetch_pdf(self, session: aiohttp.ClientSession, pdf_url: str) -> bytes:
+        async with session.get(pdf_url, timeout=30) as resp:
+            resp.raise_for_status()
+            data = await read_bounded(resp.content, PDF_BINARY_CAP)
+        if b"%PDF" not in data[:1024]:
+            raise ValueError("did not receive a PDF body")
+        return data
+
+    async def _pdftotext(self, raw: bytes) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            PDF_TEXT_BIN, "-", "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(input=raw), timeout=PDF_HARD_CEILING,
+            )
+        except asyncio.TimeoutError:
+            raise asyncio.TimeoutError(
+                f"pdftotext did not exit within {PDF_HARD_CEILING}s"
+            )
+        finally:
+            await stop_process_group(proc)
+        if proc.returncode != 0:
+            err = stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"pdftotext failed: {err}")
+        text = stdout.decode("utf-8", errors="replace")
+        if len(text.strip()) < 40:
+            raise ValueError("pdftotext extracted no text (scanned/image PDF?)")
+        return text
+
+
 # F3: Obscura registers BEFORE Jina so `active_scrapers[0]` picks the local
 # fast path when both are enabled. If Obscura's binary is missing it reports
-# enabled=False and Jina is used unchanged.
+# enabled=False and Jina is used unchanged. (D2.2: the rawfile/pdf fast-path
+# scrapers above register before Obscura — they cost ~0ms for URLs outside
+# their format.)
 @register_scraper
 class ObscuraScraper(Scraper):
     """Local headless-browser scraper using Obscura (Rust, CDP-compatible).
@@ -373,10 +834,12 @@ class ObscuraScraper(Scraper):
     (defaults to `~/searchie/.bin/obscura`); the scraper auto-disables
     itself when the binary is missing or not executable.
 
-    Output is markdown via `--dump markdown` to match Jina's input shape,
-    so the LLM compression prompt and downstream code don't need to know
-    which scraper ran. Research output is capped at 3000 chars; full=True
-    returns bounded, unabridged Markdown for direct page reads.
+    Output is cleaned article markdown in every mode: the rendered HTML is
+    fetched via `--dump html` and run through the shared main-content cleaner
+    (P4/D1.2), so research excerpts and full reads both skip .gov banners,
+    GitHub UI chrome, and nav bars. Research mode returns a focus-driven
+    excerpt (head + topically-scored windows); full=True returns bounded,
+    unabridged Markdown for direct page reads.
 
     Failure handling: a non-zero exit code or subprocess timeout returns
     a body starting with "Failed to scrape" (matching the JinaScraper
@@ -391,11 +854,18 @@ class ObscuraScraper(Scraper):
         return os.path.isfile(OBSCURA_BIN) and os.access(OBSCURA_BIN, os.X_OK)
 
     async def scrape(self, session: aiohttp.ClientSession, url: str, *,
-                     full: bool = False, max_bytes: int = 2097152) -> str:
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
         logger.info("[Sub-Agent] Deep scraping via Obscura: %s", url)
+        # P4 + D1.2 (2026-11-25): ALL modes dump the rendered HTML and run the
+        # shared main-content cleaner. Research excerpts were previously raw
+        # `--dump markdown` slices whose first 3000 chars were .gov banners,
+        # GitHub UI chrome, or NCBI nav bars (0-fact scrapes on full-text
+        # papers); the cleaned body is now excerpted by focus, not position.
+        dump_format = "html"
         cmd = [
             OBSCURA_BIN, "fetch", url,
-            "--dump", "markdown",
+            "--dump", dump_format,
             "--quiet",
             "--timeout", str(OBSCURA_TIMEOUT),
         ]
@@ -406,23 +876,29 @@ class ObscuraScraper(Scraper):
         # for process startup + stdout drain. Exceeding this kills the
         # subprocess so we don't leak a hanging browser.
         hard_ceiling = OBSCURA_TIMEOUT + 5
+        # Rendered-HTML intermediates are bigger than the markdown they
+        # become: when the caller didn't pin a budget, use the loose HTML
+        # budget (the 2 MiB default still caps the CLEANED output downstream).
+        budget = OBSCURA_MAX_HTML_BYTES if max_bytes == _DEFAULT_SCRAPE_MAX_BYTES else max_bytes
 
         async def _do_scrape() -> str:
+            # P2.3 (2026-11-25): ALWAYS launch in a fresh process group with
+            # the stripped browser env and ALWAYS clean the group up in the
+            # finally block — research-mode timeouts previously killed only
+            # the parent process and could leak headless browser children.
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                **({"start_new_session": True, "env": public_browser_env()} if full else {}),
+                start_new_session=True,
+                env=public_browser_env(),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(
-                    bounded_process_output(proc, max_bytes) if full else proc.communicate(),
+                    bounded_process_output(proc, budget),
                     timeout=hard_ceiling,
                 )
             except asyncio.TimeoutError:
-                if not full:
-                    proc.kill()
-                    await proc.wait()
                 # Re-raise with a descriptive message: the bare TimeoutError
                 # from wait_for has str() == "", which surfaced in logs as
                 # "Failed to scrape ... via Obscura: " with nothing after the
@@ -431,8 +907,7 @@ class ObscuraScraper(Scraper):
                     f"Obscura did not exit within {hard_ceiling}s for {url}"
                 )
             finally:
-                if full:
-                    await stop_process_group(proc)
+                await stop_process_group(proc)
 
             if proc.returncode != 0:
                 err = stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
@@ -444,8 +919,16 @@ class ObscuraScraper(Scraper):
                 # (e.g. Cloudflare interstitial). Raise so the scraper chain
                 # falls through; not a transient error, so no retry.
                 raise ValueError("bot-wall challenge page served instead of content")
+            # P4/D1.2: clean ALL modes (read mode since P4; research mode since
+            # D1.2 — .gov banners and GitHub chrome never reach the excerpt).
+            body = _clean_html_to_markdown(body, thin_fallback_to_document=False)
+            if _looks_like_nav_dump(body):
+                # P1.4: HTTP-200 page whose body is pure navigation chrome.
+                # Raise so the chain falls through (e.g. to Jina) instead of
+                # feeding a sidebar to the compressor.
+                raise ValueError("navigation-only page (no article prose detected)")
             logger.debug("[Sub-Agent] Obscura scraped %d chars from %s", len(body), url)
-            return body if full else body[:3000]  # Research keeps its excerpt budget.
+            return body if full else _focused_excerpt(body, focus)
 
         try:
             return await _do_scrape()
@@ -493,6 +976,48 @@ def _is_bot_wall_stub(body: str) -> bool:
     )
 
 
+# --- P1.4: Markdown nav-dump classifier (2026-11-25) -------------------------
+#
+# Companion to _is_bot_wall_stub for a different failure mode: a LIVE page
+# whose HTML is real but pure navigation chrome (year-archive sidebars,
+# menus). Obscura `--dump markdown` renders it as a wall of [a](/b) links
+# with ~no prose — an HTTP-200 "successful" scrape that feeds junk to the
+# compressor and never falls through to the next scraper (live 2026-11-25:
+# a Simon Willison post read returned 971 chars of pure sidebar nav, zero
+# article body).
+#
+# Deliberately narrow, like the bot-wall classifier: high link density AND
+# almost no non-link prose AND many links AND a bounded body size. Real
+# articles are prose-dominated. Legitimate link-index pages are rare; they
+# fail honestly to the next scraper instead of returning chrome as content
+# (change condition: relax only if a caller legitimately needs link-index
+# pages in read mode).
+
+_MD_LINK_RE = re.compile(r"\[[^\]\n]*\]\([^)\n]*\)")
+_NAV_DUMP_MIN_CHARS = 150      # shorter bodies: emptiness is handled elsewhere
+_NAV_DUMP_MAX_CHARS = 20000    # don't classify very long bodies (prose wins there)
+_NAV_DUMP_MIN_LINKS = 8
+_NAV_DUMP_LINK_DENSITY = 0.6   # >=60% of non-whitespace chars inside link spans
+_NAV_DUMP_PROSE_FLOOR = 500    # and < this many chars of non-link prose
+
+
+def _looks_like_nav_dump(body: str) -> bool:
+    """True when a markdown body is mostly link chrome with no article prose."""
+    if len(body) < _NAV_DUMP_MIN_CHARS or len(body) > _NAV_DUMP_MAX_CHARS:
+        return False
+    links = _MD_LINK_RE.findall(body)
+    if len(links) < _NAV_DUMP_MIN_LINKS:
+        return False
+    total = len(re.sub(r"\s+", "", body))
+    if not total:
+        return False
+    link_chars = sum(len(lnk) for lnk in links)
+    # Prose = body with each [text](url) span replaced by just the anchor text.
+    prose = _MD_LINK_RE.sub(lambda m: m.group(0)[1:m.group(0).index("](")], body)
+    prose_chars = len(re.sub(r"\s+", "", prose))
+    return (link_chars / total) >= _NAV_DUMP_LINK_DENSITY and prose_chars < _NAV_DUMP_PROSE_FLOOR
+
+
 @register_scraper
 class JinaScraper(Scraper):
     """Jina Reader API: turns a URL into clean markdown.
@@ -508,7 +1033,8 @@ class JinaScraper(Scraper):
     name = "jina"
 
     async def scrape(self, session: aiohttp.ClientSession, url: str, *,
-                     full: bool = False, max_bytes: int = 2097152) -> str:
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
         logger.info("[Sub-Agent] Deep scraping via Jina Reader: %s", url)
         jina_url = f"https://r.jina.ai/{url}"
         headers = {"X-Return-Format": "markdown"}
@@ -534,8 +1060,14 @@ class JinaScraper(Scraper):
                     # bot-walled. Message names the mechanism so the read
                     # chain's failure string is honest in the response meta.
                     raise ValueError("target served a CAPTCHA wall (Jina blocked)")
+                if _looks_like_nav_dump(text):
+                    # P1.4: same nav-dump guard as Obscura — fall through to
+                    # the next scraper instead of returning chrome as content.
+                    raise ValueError("navigation-only page (no article prose detected)")
                 logger.debug("[Sub-Agent] Scraped %d characters from %s", len(text), url)
-                return text if full else text[:3000]
+                # D1.2: focus-driven excerpt (head + scored windows) replaces
+                # the blind [:3000] slice.
+                return text if full else _focused_excerpt(text, focus)
 
         try:
             async for attempt in AsyncRetrying(
@@ -559,6 +1091,29 @@ def _wayback_html_to_markdown(html: str) -> str:
     installed in the runtime venv). Falls back to the whole document if
     article selection yields nothing usable.
     """
+    return _clean_html_to_markdown(html, thin_fallback_to_document=True)
+
+
+def _clean_html_to_markdown(html: str, *, thin_fallback_to_document: bool = True,
+                            min_text_share: float = 0.15) -> str:
+    """HTML -> cleaned markdown: strip chrome, prefer <article>/<main> (P4).
+
+    The shared cleaning pipeline. Used by the archived-copy scrapers since
+    F5/F6, and (P4, 2026-11-25) by live read-mode Obscura scrapes so the
+    returned page is main content rather than chrome-wrapped rendering.
+
+    - script/style/noscript/template/iframe/form/nav/header/footer/aside/svg
+      are decomposed first.
+    - <article>/<main> is preferred, but only when its TEXT (not raw bytes)
+      is a meaningful share (min_text_share) of the page's text AND at least
+      200 chars — a docs-index page whose "content" is chrome-relative links
+      must not have its body replaced by a thin article wrapper.
+    - thin_fallback_to_document=False (live reads) raises ValueError instead
+      of returning the whole document when article extraction is thin: the
+      chain falls through to the next scraper rather than risking a
+      chrome-dominated body. The archived-copy path keeps the old fallback
+      (there is no next scraper).
+    """
     from bs4 import BeautifulSoup
     from markdownify import markdownify
 
@@ -569,14 +1124,33 @@ def _wayback_html_to_markdown(html: str) -> str:
     ]):
         tag.decompose()
 
+    def _text_len(s) -> int:
+        return len(re.sub(r"\s+", "", s.get_text(" ") or ""))
+
+    total_text = _text_len(soup)
     candidates = [s for s in (soup.find("article"), soup.find("main")) if s]
     for candidate in candidates:
-        text = markdownify(str(candidate), strip=["img"]).strip()
-        if len(text) >= 200:  # article/main exists and has real content
-            return _collapse_blank_lines(text)
-
+        # Meaningful share measured on TEXT, not bytes: a nav-sandwiched
+        # 30KB link list must not hijack a page whose real content is the
+        # surrounding document (and vice versa).
+        ctext = _text_len(candidate)
+        if ctext >= 200 and (not total_text or ctext / total_text >= min_text_share):
+            text = markdownify(str(candidate), strip=["img"]).strip()
+            if len(text) >= 200:
+                return _collapse_blank_lines(text)
+    if candidates and not thin_fallback_to_document:
+        # An article/main existed but none met the share/content bar.
+        # Live read: don't return a chrome-dominated soup — raise so the
+        # chain falls through to the next scraper (e.g. Jina).
+        raise ValueError("main-content extraction was too thin relative to page text")
     text = markdownify(str(soup), strip=["img"]).strip()
-    return _collapse_blank_lines(text)
+    text = _collapse_blank_lines(text)
+    if not thin_fallback_to_document and total_text and len(text) < 200:
+        # Live read, no article/main: extraction produced chrome residue or
+        # near-empty output — fail the scrape so the chain tries the next
+        # scraper.
+        raise ValueError("main-content extraction yielded no usable article body")
+    return text
 
 
 def _collapse_blank_lines(text: str) -> str:
@@ -646,7 +1220,8 @@ class ArchiveTodayScraper(Scraper):
         return ARCHIVETODAY_ENABLED and bool(ARCHIVETODAY_MIRRORS)
 
     async def scrape(self, session: aiohttp.ClientSession, url: str, *,
-                     full: bool = False, max_bytes: int = 2097152) -> str:
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
         logger.info("[Sub-Agent] Deep scraping via archive.today: %s", url)
 
         async def _do_scrape() -> str:
@@ -684,7 +1259,7 @@ class ArchiveTodayScraper(Scraper):
                 f"could not be read.\n\n"
             )
             body = provenance + body
-            return body if full else body[:3000]
+            return body if full else _focused_excerpt(body, focus)
 
         try:
             async for attempt in AsyncRetrying(
@@ -788,7 +1363,8 @@ class WaybackScraper(Scraper):
         return WAYBACK_ENABLED
 
     async def scrape(self, session: aiohttp.ClientSession, url: str, *,
-                     full: bool = False, max_bytes: int = 2097152) -> str:
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
         logger.info("[Sub-Agent] Deep scraping via Wayback Machine: %s", url)
 
         async def _do_scrape() -> str:
@@ -813,7 +1389,7 @@ class WaybackScraper(Scraper):
                 f"could not be read.\n\n"
             )
             body = provenance + body
-            return body if full else body[:3000]
+            return body if full else _focused_excerpt(body, focus)
 
         try:
             async for attempt in AsyncRetrying(
@@ -975,6 +1551,23 @@ SEARCHIE_HTTP_TIMEOUT = aiohttp.ClientTimeout(
     connect=int(os.environ.get("SEARCHIE_HTTP_CONNECT_TIMEOUT", "10")),
 )
 
+# --- P2.4: stage telemetry hook ----------------------------------------------
+# server.py installs a callback here to observe sweep/compress phase
+# boundaries for the /health/queue stage telemetry. Signature: hook(stage).
+# The hook must never break research: the server-side wrapper swallows
+# errors, and _notify_stage double-guards.
+StageHook = Optional[Callable[[str], None]]
+STAGE_HOOK: StageHook = None
+
+
+def _notify_stage(stage: str) -> None:
+    if STAGE_HOOK is not None:
+        try:
+            STAGE_HOOK(stage)
+        except Exception:  # noqa: BLE001 — telemetry must never break research
+            pass
+
+
 # --- Phase 5: Scraper concurrency control ----------------------------------
 # Limits how many URLs can be scraped concurrently.
 # Default is 2 (matching the current behavior of scraping 2 URLs).
@@ -996,6 +1589,71 @@ def get_scraper_semaphore() -> Optional[asyncio.Semaphore]:
     if _scraper_semaphore is None:
         _scraper_semaphore = asyncio.Semaphore(SEARCHIE_SCRAPER_CONCURRENCY)
     return _scraper_semaphore
+
+
+# P1.2 (2026-11-25): single-shot sweeps deep-scrape the top 3 non-Wikipedia
+# discovered URLs by default (was 2, with slot #1 routinely burned re-scraping
+# a Wikipedia page whose clean text already came from the MediaWiki API).
+SCRAPE_TOP = max(0, int(os.environ.get("SEARCHIE_SCRAPE_TOP", "3")))
+
+
+def _is_wikipedia_url(url: str) -> bool:
+    """True for wikipedia.org / *.wikipedia.org URLs."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "wikipedia.org" or host.endswith(".wikipedia.org")
+
+
+def _select_scrape_targets(per_engine_urls: list[list[str]], scrape_top: int) -> list[str]:
+    """Choose which discovered URLs to deep-scrape (P1.2, 2026-11-25).
+
+    - Wikipedia URLs are skipped: WikipediaEngine already pulled their clean
+      text via the MediaWiki API, so re-scraping the HTML chrome wastes a
+      slot (live 2026-11-25: 1 of 2 slots went to en.wikipedia.org/wiki/Qwen
+      and Exa got zero scrapes). They stay in discovered_urls so [N]
+      citations still bind. Deep-research mode is unaffected: it scrapes its
+      own selection and has no separate Wikipedia payload.
+    - Remaining slots interleave round-robin across engines so one engine's
+      results can't crowd out another's.
+    """
+    if scrape_top <= 0 or not per_engine_urls:
+        return []
+    selected: list[str] = []
+    seen: set[str] = set()
+    max_depth = max(len(urls) for urls in per_engine_urls)
+    for depth in range(max_depth):
+        for engine_urls in per_engine_urls:
+            if depth >= len(engine_urls):
+                continue
+            url = engine_urls[depth]
+            if url in seen or _is_wikipedia_url(url):
+                continue
+            seen.add(url)
+            selected.append(url)
+            if len(selected) >= scrape_top:
+                return selected
+    return selected
+
+
+def _format_engine_hits(res: "EngineResult", url_index: dict[str, int]) -> str:
+    """Render one engine's web hits as clean numbered lines (P1.3).
+
+    Replaces raw_text=str(results): the Python dict reprs wasted tokens and
+    hid the [N] indices from the compressor. Each hit shows its global
+    citation index so the LLM can bind facts to the exact source URL, plus
+    the publication date when the engine provides one (D4).
+    """
+    lines = [f"{res.name.upper()}:"]
+    for h in res.hits:
+        idx = url_index.get(h["url"])
+        marker = f"[{idx}] " if idx else ""
+        published = f" (published: {h['published']})" if h.get("published") else ""
+        lines.append(f"- {marker}{h['title']} — {h['url']}{published}")
+        if h.get("snippet"):
+            lines.append(f"  {h['snippet']}")
+    return "\n".join(lines) + "\n\n"
 
 
 async def _acquire_scraper_slot() -> bool:
@@ -1025,6 +1683,7 @@ async def _scrape_with_fallback(
     session: aiohttp.ClientSession,
     url: str,
     scrapers: list,
+    focus: Optional[str] = None,
 ) -> str:
     """Scrape a URL, trying each enabled scraper until one returns content.
 
@@ -1032,7 +1691,8 @@ async def _scrape_with_fallback(
     "Failed to scrape..." results count as failures so the next scraper
     gets a chance (e.g. Obscura times out -> Jina rescues the page).
     Returns the first usable body, the last failure message, or a generic
-    failure string.
+    failure string. `focus` (D1.2) flows through for topic-relevant
+    excerpting in research mode.
     """
     last_err: Optional[str] = None
     for scraper in scrapers:
@@ -1041,7 +1701,7 @@ async def _scrape_with_fallback(
             last_err = f"Failed to scrape {url}: scraper slot timeout"
             break
         try:
-            body = await scraper.scrape(session, url)
+            body = await scraper.scrape(session, url, focus=focus)
         finally:
             _release_scraper_slot()
         # Empty body = exit-0 page that rendered no markdown: useless to the
@@ -1119,13 +1779,14 @@ class MegaResearchSubAgent:
             await self._http_client.aclose()
             logger.info("[Sub-Agent] Closed AsyncOpenAI/httpx client")
 
-    async def run_sweep(self, topic: str, scrape_top: int = 2) -> tuple[str, dict, list[str]]:
+    async def run_sweep(self, topic: str, scrape_top: Optional[int] = None) -> tuple[str, dict, list[str]]:
         """Coordinates the parallel search, URL extraction, deep scraping, and compilation.
 
         scrape_top: how many discovered URLs to deep-scrape into the payload
-        (default 2, the historical behavior). Pass 0 to get URL discovery
-        only — used by the deep-research controller (deep_research.py),
-        which scrapes its own URL selection across rounds instead.
+        (None = SEARCHIE_SCRAPE_TOP, default 3 — P1.2). Pass 0 to get URL
+        discovery only — used by the deep-research controller
+        (deep_research.py), which scrapes its own URL selection across
+        rounds instead.
         
 
         Uses the F2 engine registry: iterates `SEARCH_ENGINES` for the
@@ -1134,14 +1795,21 @@ class MegaResearchSubAgent:
         class docstrings on SearchEngine and Scraper.
 
         Returns:
-            (consolidated_payload, engine_status, discovered_urls)
+            (consolidated_payload, engine_status, discovered_urls, engine_hits)
             - consolidated_payload: the multi-engine text dump for the LLM
             - engine_status: per-engine status, e.g.
                 {"wikipedia": "ok", "tavily": "skipped", "exa": "failed",
                  "jina": ["ok", "failed"]}
-            - discovered_urls: deduplicated URLs the sweep found
+            - discovered_urls: deduplicated canonical URLs the sweep found
+            - engine_hits: structured hits ({title, url, snippet, published,
+              engine}) deduped across engines (D2.1, 2026-11-25) — Deep
+              Research selects scrapes and rescues bot-walled sources from
+              these instead of re-deriving them from the payload.
         """
         logger.info("[Sub-Agent] Starting full sweep for topic: %s", topic)
+        _notify_stage("sweep:engines")
+        if scrape_top is None:
+            scrape_top = SCRAPE_TOP
         # Phase 3: Use the persistent session instead of creating one per request
         session = await self._get_aiohttp_session()
         # ---- Step 1: run all enabled search engines in parallel ----
@@ -1182,19 +1850,49 @@ class MegaResearchSubAgent:
                 )
 
         # ---- Step 2: collect unique URLs in encounter order ----
+        # D2.2: canonicalize BEFORE dedup so arXiv /abs//pdf//html variants,
+        # GitHub case variants, and tracking-param'd news URLs collapse to
+        # one slot. The canonical form is kept as the display/citation URL.
+        # Per-engine URL lists are kept alongside the flat list so the
+        # scrape-target selection can interleave across engines (P1.2).
         seen: set[str] = set()
         discovered_urls: list[str] = []
+        per_engine_urls: list[list[str]] = []
         for res in normalised.values():
+            engine_urls: list[str] = []
             for url in res.urls:
-                if url and url not in seen:
-                    seen.add(url)
-                    discovered_urls.append(url)
+                canonical = _canonicalize_url(url)
+                if canonical and canonical not in seen:
+                    seen.add(canonical)
+                    discovered_urls.append(canonical)
+                    engine_urls.append(canonical)
+            if engine_urls:
+                per_engine_urls.append(engine_urls)
         logger.info(
             "[Sub-Agent] Total unique URLs discovered: %d", len(discovered_urls),
         )
 
+        # D2.1: dedup structured hits (with engine attribution) by canonical
+        # URL. Deep Research scores candidates from these (consensus + snippet
+        # overlap) and rescues bot-walled sources from their snippets.
+        engine_hits: list[dict] = []
+        for res in normalised.values():
+            for hit in res.hits:
+                canonical = _canonicalize_url(str(hit.get("url") or ""))
+                if not canonical:
+                    continue
+                engine_hits.append({**hit, "url": canonical, "engine": res.name})
+        deduped_hits: list[dict] = []
+        seen_hits: set[str] = set()
+        for hit in engine_hits:
+            if hit["url"] in seen_hits:
+                continue
+            seen_hits.add(hit["url"])
+            deduped_hits.append(hit)
+        engine_hits = deduped_hits
+
         # ---- Step 3: deep-scrape top URLs with all enabled scrapers ----
-        target_urls_to_scrape = discovered_urls[:max(0, scrape_top)]
+        target_urls_to_scrape = _select_scrape_targets(per_engine_urls, max(0, scrape_top))
         logger.info(
             "[Sub-Agent] Selecting %d target URLs for deep scraping.",
             len(target_urls_to_scrape),
@@ -1206,6 +1904,7 @@ class MegaResearchSubAgent:
         # not hard-coded to "jina" anymore).
         active_scraper_name: Optional[str] = None
         if target_urls_to_scrape and active_scrapers:
+            _notify_stage("sweep:scrape")
             # Fallback chain: try each enabled scraper in registration order
             # (Obscura first, Jina second) until one returns usable content.
             # Previously only active_scrapers[0] was used, so a single scraper
@@ -1216,7 +1915,7 @@ class MegaResearchSubAgent:
             # This limits how many URLs can be scraped simultaneously,
             # protecting CPU and memory when Obscura is running.
             async def _bounded_scrape(url: str) -> str:
-                return await _scrape_with_fallback(session, url, active_scrapers)
+                return await _scrape_with_fallback(session, url, active_scrapers, focus=topic)
 
             scrape_tasks = [
                 _bounded_scrape(url) for url in target_urls_to_scrape
@@ -1224,9 +1923,14 @@ class MegaResearchSubAgent:
             scraped_pages = list(await asyncio.gather(*scrape_tasks))
 
         # ---- Step 4: build consolidated context payload ----
+        # P1.3: engines with structured hits render as clean numbered blocks
+        # (global [N] index — same numbering the citation block uses).
+        url_index_map: dict[str, int] = {u: i + 1 for i, u in enumerate(discovered_urls)}
         consolidated_payload = f"=== BROAD SEARCH FINDINGS FOR: {topic} ===\n"
         for res in normalised.values():
-            if res.raw_text:
+            if res.hits:
+                consolidated_payload += _format_engine_hits(res, url_index_map)
+            elif res.raw_text:
                 consolidated_payload += f"{res.name.upper()}:\n{res.raw_text}\n\n"
         consolidated_payload += "=== FULL DEEP-SCRAPED PAGE MARKDOWN ===\n"
         for url, body in zip(target_urls_to_scrape, scraped_pages):
@@ -1240,7 +1944,7 @@ class MegaResearchSubAgent:
             "[Sub-Agent] Sweep completed. Payload size: %d characters",
             len(consolidated_payload),
         )
-        return consolidated_payload, engine_status, discovered_urls
+        return consolidated_payload, engine_status, discovered_urls, engine_hits
 
     async def compress_with_model(
         self,
@@ -1260,6 +1964,7 @@ class MegaResearchSubAgent:
         corresponding URLs. The result gains a `facts_with_citations` field.
         """
         logger.info("[Sub-Agent] Sweep finished. Commencing compression phase via %s for topic: %s", self.model_name, topic)
+        _notify_stage("compress")
 
         system_instruction = (
             "You are a Data Compression Sub-Agent. Your task is to swallow thousands of words "
@@ -1290,8 +1995,19 @@ class MegaResearchSubAgent:
                 f"{url_index_lines}\n"
             )
 
+        # P3.1/D4 (2026-11-25): ground the model in today's date — temporal
+        # claims ("latest", "released this week") and contradiction checks
+        # against older sources need the current date, which the model can't
+        # reliably know.
+        utc_today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        date_line = (
+            f"CURRENT DATE: {utc_today} (UTC). Prefer recent, dated facts; "
+            "when a fact has a date, version, or model number, state it explicitly.\n\n"
+        )
+
         compression_prompt = (
-            f"Analyze the gathered multi-source web intelligence data concerning: '{topic}'.\n\n"
+            date_line
+            + f"Analyze the gathered multi-source web intelligence data concerning: '{topic}'.\n\n"
             f"RAW SWEEP DATA:\n{full_payload}\n\n"
             f"{citation_block}\n"
             "CRITICAL INSTRUCTIONS:\n"
@@ -1379,8 +2095,8 @@ async def run_research(agent: "MegaResearchSubAgent", topic: str, ticker_data: s
         On failure, includes:
           - error, raw_fallback
     """
-    sweep_result = await agent.run_sweep(topic)
-    # Defensive guard: run_sweep always returns a 3-tuple, but a None return
+    sweep_result = await agent.run_sweep(topic, scrape_top=SCRAPE_TOP)
+    # Defensive guard: run_sweep always returns a 4-tuple, but a None return
     # (seen once historically, e.g. via task cancellation) must not crash the
     # whole request with "cannot unpack non-iterable NoneType object".
     if sweep_result is None:
@@ -1389,7 +2105,7 @@ async def run_research(agent: "MegaResearchSubAgent", topic: str, ticker_data: s
             "error": "Research sweep returned no data (internal error); please retry.",
             "raw_fallback": "",
         }
-    payload, engine_status, discovered_urls = sweep_result
+    payload, engine_status, discovered_urls, _engine_hits = sweep_result
     final_json = await agent.compress_with_model(
         payload, topic, ticker_context=ticker_data,
         discovered_urls=discovered_urls,
@@ -1415,8 +2131,14 @@ async def run_research(agent: "MegaResearchSubAgent", topic: str, ticker_data: s
 
 # --- D3: citation binding ----------------------------------------------------
 
+# P1.6 (2026-11-25): match optional horizontal whitespace before the marker,
+# so stripping " [N]" doesn't leave a stranded space before punctuation.
 # Matches [N], [N], [M, K] — comma-separated integers inside square brackets.
-_CITATION_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_CITATION_RE = re.compile(r"[ \t]*\[(\d+(?:\s*,\s*\d+)*)\]")
+
+# Stranded space before punctuation after marker stripping
+# ("respectively [1][2]." -> "respectively ." -> "respectively.").
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([.,;:!?)\]])")
 
 # Matches a leading "- " or "* " bullet, with optional whitespace.
 _BULLET_RE = re.compile(r"^[\s]*[-*]\s*")
@@ -1447,6 +2169,8 @@ def _bind_citations(facts: list, urls: list[str]) -> list[dict]:
                         seen_indices.append(n)
         # Strip the markers from the text and any leading bullet
         clean_text = _BULLET_RE.sub("", _CITATION_RE.sub("", raw)).strip()
+        # P1.6: collapse any space left before punctuation by the strip.
+        clean_text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", clean_text)
         source_urls = [urls[n - 1] for n in seen_indices]
         enriched.append({"text": clean_text, "source_urls": source_urls})
     return enriched

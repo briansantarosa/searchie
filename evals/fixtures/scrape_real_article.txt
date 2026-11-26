@@ -1,0 +1,14 @@
+# Claude Opus 4.5
+
+Anthropic released Claude Opus 4.5 this week, and it is a significant step up
+from the previous generation on agentic coding benchmarks.
+
+The headline numbers put it at the top of SWE-Bench Verified among frontier
+models, with strong results on terminal-based tasks as well. Pricing dropped
+compared to Opus 4.1, which changes the cost-benefit for long agent runs.
+
+See [the announcement](https://www.anthropic.com/news) and the
+[model card](https://docs.anthropic.com/) for details. My quick take after a
+day of use: the model is noticeably better at knowing when to stop, which is
+the kind of improvement that does not show up in benchmark tables but matters
+enormously in practice.

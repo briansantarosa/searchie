@@ -64,20 +64,25 @@ sub-agent in an iterative controller (`deep_research.py`):
 ```
 ┌──────────────────── DeepResearchController: one round ──────────────┐
 │ 1. LLM plans 2–4 gap-driven queries (never repeats an issued query) │
-│ 2. Engine sweep per query (discovery only, scrape_top=0)            │
-│ 3. Scrape best NEW urls only (visited-URL set; pool backfills       │
-│    across rounds; failures never retried)                           │
-│ 4. Incremental extractor → new facts w/ [N] citations against the   │
-│    global source index; corroboration counted across rounds         │
+│ 2. Queries sweep IN PARALLEL (discovery only, scrape_top=0);        │
+│    structured hits (title/snippet/published) flow to the controller │
+│ 3. Scrape selection is consensus-ranked (D1.1): topic seeds first,  │
+│    extractor-hop URLs, cross-query consensus, snippet-overlap,      │
+│    forward engine rank — capped PER ROUND; bot-walled hosts with    │
+│    2+ refusals are skipped; Wikipedia pages are never scraped       │
+│    (their API text arrives free via hits); failed scrapes are       │
+│    rescued by their engine snippet                                  │
+│ 4. Incremental extractor (pages batched) → new facts w/ [N]         │
+│    citations against the global source index; corroboration counted │
 │ 5. Reflector: sufficient? (advisory — mechanical caps are backstop) │
 └──────────────────────────┬──────────────────────────────────────────┘
           ↑ repeat until a stop condition fires ↓
-   stop conditions: reflector sufficient · reflector dithering (2x
-   insufficient w/o new questions) · 2 factless rounds · max_rounds ·
-   max_seconds · max_llm_calls · max_urls · no new queries
+   stop conditions: reflector sufficient · 2 factless rounds ·
+   max_rounds · max_seconds · max_llm_calls · max_urls · no new queries
           ↓
-   full markdown report (programmatic source list; facts condensed
-   first when oversized) + state snapshot persisted to research_runs/
+   full markdown report (cited-only global-indexed source list + in-
+   report appendix; hallucinated [N] markers stripped; zero-fact runs
+   skip the writer) + state snapshot persisted to research_runs/
 ```
 
 The CLI (`python mega_research_sub_agent.py --topic "..."`) is preserved
@@ -112,7 +117,12 @@ cp .env.example .env
 #   OPENAI_API_KEY  — placeholder is fine for local vLLM
 ```
 
-The LLM endpoint defaults to `http://localhost:8080/v1` (any OpenAI-compatible server). If you set `TAVILY_API_KEY` and/or `EXA_API_KEY`, those engines will be used; otherwise they're skipped with a warning and the sweep continues with the remaining engines.
+The LLM endpoint and model are **required configuration** — Searchie refuses
+to start without them (no silent fallbacks since 2026-11-26; the old defaults
+predated the current endpoint). Any OpenAI-compatible server works. If you
+set `TAVILY_API_KEY` and/or `EXA_API_KEY`, those engines will be used;
+otherwise they're skipped with a warning and the sweep continues with the
+remaining engines.
 
 ### 3. Run
 
@@ -145,7 +155,7 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 | Endpoint       | Method | Purpose                                                |
 | -------------- | ------ | ------------------------------------------------------ |
 | `/chat`        | POST   | Main research endpoint. Accepts `{sender, query, mode}`. A single http(s) URL query returns full page content (`mode: read`); other queries research (`mode: research`); `mode: deep` runs the iterative deep-research loop synchronously. |
-| `/research`    | POST   | Start an **async deep-research job**; returns `{job_id}` immediately. Accepts `{sender, query, resume?}`. Repeat queries are served instantly from the deep result cache. |
+| `/research`    | POST   | Start an **async deep-research job**; returns `{job_id}` immediately. Accepts `{sender, query, resume?, max_rounds?, max_urls?}` (budget overrides clamped to env ceilings). Repeat queries are served instantly from the deep result cache. |
 | `/research/{job_id}` | GET | Poll a deep job: live progress while running, full report when done. |
 | `/health`      | GET    | Liveness probe. Always 200 if the process is up.       |
 | `/health/ready`| GET    | Readiness probe. Checks config (API keys, LLM URL).    |
@@ -156,8 +166,9 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 
 | Variable                     | Default                                  | Description                                          |
 | ---------------------------- | ---------------------------------------- | ---------------------------------------------------- |
-| `SEARCHIE_MODEL`            | `qwen3.6:27b-q6-mtp`                     | Model name to use for compression                   |
-| `OPENAI_BASE_URL`            | `http://localhost:8080/v1`            | OpenAI-compatible endpoint                          |
+| `SEARCHIE_MODEL`            | _(required)_                              | Model name to use for compression                   |
+| `OPENAI_BASE_URL`            | _(required)_                          | OpenAI-compatible endpoint                          |
+| `OPENAI_API_KEY`             | _(required; any string for local proxies)_ | API key for the endpoint                       |
 | `OPENAI_API_KEY`             | `ollama`                                 | Placeholder is fine for local vLLM/llamacpp         |
 | `SEARCHIE_OPENAI_TIMEOUT`    | `240`                                    | Per-attempt Qwen/OpenAI-compatible request timeout (seconds) |
 | `TAVILY_API_KEY`             | *(empty)*                                | Tavily search API key. Engine skipped if empty.     |
@@ -175,15 +186,21 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 | `SEARCHIE_DEEP_MAX_LLM_CALLS` | `40`                                   | Deep mode: max LLM calls per run (plan/extract/reflect/condense/report) |
 | `SEARCHIE_DEEP_MAX_URLS`    | `30`                                     | Deep mode: max URLs deep-scraped per run |
 | `SEARCHIE_DEEP_QUERIES_PER_ROUND` | `3`                                | Deep mode: queries the planner proposes per round |
-| `SEARCHIE_DEEP_SCRAPES_PER_ROUND` | `4`                                | Deep mode: max URLs scraped per round |
+| `SEARCHIE_DEEP_SCRAPES_PER_ROUND` | `8`                                | Deep mode: max URLs scraped per round (consensus-ranked) |
+| `SEARCHIE_RAW_TEXT_MAX_BYTES` | `4194304`                              | Byte cap for GitHub/HF raw-text fast-path fetches |
+| `SEARCHIE_PDF_MAX_BYTES`      | `10485760`                             | Byte cap for PDF downloads before local pdftotext extraction |
 | `SEARCHIE_DEEP_PERSIST`     | `1`                                      | Deep mode: persist run state to `research_runs/` after each round (0=off) |
 | `SEARCHIE_DEEP_RUN_DIR`     | `<project>/research_runs`                | Deep mode: where run snapshots are written |
 | `SEARCHIE_DEEP_JOB_TTL`     | `3600`                                   | Deep jobs: how long finished job records stay pollable (seconds) |
 | `SEARCHIE_DEEP_JOB_MAX`     | `200`                                    | Deep jobs: max job records before oldest finished are evicted |
 | `SEARCHIE_CACHE_TTL`        | `3600`                                   | TTL for the in-memory result cache (seconds, 0=off) |
 | `SEARCHIE_CACHE_MAX_SIZE`   | `1024`                                   | Max entries in the result cache (oldest evicted)     |
+| `SEARCHIE_SCRAPE_TOP`       | `3`                                      | URLs deep-scraped per single-shot sweep (Wikipedia excluded, engines interleaved) |
+| `SEARCHIE_DEEP_CONCURRENCY` | `1`                                      | Dedicated deep-job admission slots (separate from /chat) |
+| `SEARCHIE_DEEP_QUEUE_TIMEOUT` | `900`                                  | Seconds a queued deep job waits for a deep slot      |
 | `SEARCHIE_READ_TIMEOUT`     | `60`                                     | Direct URL read deadline (seconds)                   |
 | `SEARCHIE_READ_MAX_BYTES`   | `2097152`                                | Full-page output cap, enforced while streaming (bytes) |
+| `SEARCHIE_READ_MAX_HTML_BYTES` | `8388608`                              | Byte budget for Obscura's raw HTML intermediate (before main-content cleaning) |
 | `SEARCHIE_READ_CACHE_TTL`   | `300`                                    | Read cache TTL (seconds, 0=off)                      |
 | `SEARCHIE_READ_CACHE_BYTES` | `16777216`                               | Read cache serialized-content budget (bytes)         |
 | `SEARCHIE_READ_MAX_PENDING` | `32`                                     | Max distinct in-flight page reads                    |
@@ -200,7 +217,7 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
   - `searchie_cache_hits_total{sender}` / `searchie_cache_misses_total{sender}` — cache effectiveness
   - `searchie_cache_size_entries` — current cache size (histogram)
 - **Health** endpoints cover liveness, readiness (config), and deep probe (LLM + yfinance).
-- **Result cache**: identical `(sender, query)` pairs within `SEARCHIE_CACHE_TTL` are served from memory instead of re-running the full sweep. Cache hits return `elapsed_seconds=0.0` and `meta.cached=True` so callers can distinguish them. In our smoke tests this is an ~80× speedup (8s → 0.1s for the same query).
+- **Result cache**: identical normalized queries within `SEARCHIE_CACHE_TTL` are served from memory instead of re-running the full sweep — the key is the query alone (2026-11-25: sender dropped, so different agents share cache entries and in-flight work). Cache hits return `elapsed_seconds=0.0` and `meta.cached=True` so callers can distinguish them. In our smoke tests this is an ~80× speedup (8s → 0.1s for the same query).
 
 ## Tests
 
@@ -313,11 +330,22 @@ keeps searching as it learns:
    mechanical budget caps are the real backstop). Its missing questions seed
    the next round's planning.
 
-The loop stops on: reflector *sufficient*, reflector dithering (2x
-insufficient with no new questions), 2 consecutive factless rounds, no new
-queries, or any budget cap (`SEARCHIE_DEEP_MAX_ROUNDS`, `MAX_SECONDS`,
+The loop stops on: reflector *sufficient*, 2 consecutive factless rounds,
+no new queries, or any budget cap (`SEARCHIE_DEEP_MAX_ROUNDS`, `MAX_SECONDS`,
 `MAX_LLM_CALLS`, `MAX_URLS`). Whatever stops it, a report is always written —
 with a mechanical fallback report if even the report LLM call fails.
+
+Integrity guarantees (D1.3): extraction may only cite the sources of the
+pages it actually read; the report writer only sees cited sources; invented
+`[N]` markers are stripped; a zero-fact run skips the report writer entirely
+(nothing citable = no LLM-written prose); the report carries a global-indexed
+`## Sources` appendix so every `[N]` resolves.
+
+Source coverage (D2): arXiv abs/pdf/html variants collapse to one slot
+(the full-text HTML form is fetched); GitHub/Hugging Face blob pages are
+fetched as raw text (no browser chrome); PDFs are downloaded and extracted
+locally with `pdftotext`; bot-walled pages contribute their search-engine
+snippet as a clearly-marked excerpt instead of disappearing.
 
 ### Using it
 
@@ -373,8 +401,8 @@ The `GET /research/{job_id}` `result` is the same payload; while running,
   continues a crashed run from its snapshot; resuming a finished run returns
   the stored report with zero new LLM/engine calls.
 - Finished deep results land in the result cache under
-  `sender|query|deep`, so repeating the same deep query is answered
-  instantly (`meta.cached: true`).
+  `query|deep` (non-default per-request budget overrides join the key), so
+  repeating the same deep query is answered instantly (`meta.cached: true`).
 - Job records poll for `SEARCHIE_DEEP_JOB_TTL` (1h default) after finishing.
   Job registry and result cache are in-memory: a server restart clears them,
   but the disk snapshots survive — `resume` is the recovery path.

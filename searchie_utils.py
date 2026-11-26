@@ -27,33 +27,29 @@ def extract_first_json(text: str) -> Optional[dict]:
       - explanatory text after the JSON
       - multiple JSON objects (returns the first valid one)
 
+    P1.5 (2026-11-25): parses with json.JSONDecoder.raw_decode at each '{'
+    offset instead of counting braces. The old counter ignored JSON string
+    quotes, so a literal '}' inside a string value (code, math, templates —
+    common in report_markdown) dropped the depth to zero mid-object, failed
+    to parse, and aborted. raw_decode tracks strings and escapes properly;
+    on a decode error we advance to the next '{' and try again (bounded).
+
     Returns the parsed dict, or None if no valid top-level JSON object is found.
     """
     if not text:
         return None
-    brace_depth = 0
-    start = i = text.find("{")
-    while i < len(text):
-        ch = text[i]
-        if ch == "{":
-            if brace_depth == 0:
-                start = i
-            brace_depth += 1
-        elif ch == "}":
-            brace_depth -= 1
-            if brace_depth == 0:
-                chunk = text[start : i + 1]
-                try:
-                    obj = json.loads(chunk)
-                    if isinstance(obj, dict):
-                        return obj
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
-                # Stop at the first top-level {} that isn't valid JSON —
-                # trying later braces rarely helps and risks infinite loops
-                # on pathological input.
-                break
-        i += 1
+    decoder = json.JSONDecoder()
+    i = text.find("{")
+    attempts = 0
+    while i != -1 and attempts < 10:
+        attempts += 1
+        try:
+            obj, _end = decoder.raw_decode(text, i)
+            if isinstance(obj, dict):
+                return obj
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            pass
+        i = text.find("{", i + 1)
     return None
 
 

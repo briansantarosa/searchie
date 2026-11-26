@@ -12,6 +12,8 @@ import aiohttp
 # directly from the searchie root).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import _bootstrap_env  # noqa: E402,F401  (required LLM env for public-tree runs)
+
 import mega_research_sub_agent as m
 
 
@@ -202,12 +204,14 @@ class TestScrape(unittest.IsolatedAsyncioTestCase):
         self.assertIn("snapshot 2026-10-01 03:18:41 UTC", body)
         self.assertIn("Wall Street Reality Check", body)
 
-    async def test_research_mode_truncates_to_3000(self):
+    async def test_research_mode_excerpts_long_bodies(self):
         long_html = ("<html><body><article><p>" + "word " * 4000 + "</p>"
                      "</article></body></html>")
         session = _Recorder([_cdx_response(CDX_ROWS), _html_response(long_html)])
         body = await m.WaybackScraper().scrape(session, "https://example.com/")
-        self.assertLessEqual(len(body), 3000)
+        # D1.2: research excerpts are head + focus-scored windows (~8K, aligned
+        # with the extractor budget) — no focus given, so a plain front slice.
+        self.assertLessEqual(len(body), 8100)
 
     async def test_no_snapshot_returns_failure_string_without_retry(self):
         session = _Recorder([_cdx_response([])])
@@ -529,6 +533,59 @@ class TestSpn2Rescue(unittest.IsolatedAsyncioTestCase):
         self.assertIn("snapshot 2026-10-01 16:25:29 UTC", body)
         self.assertIn("Wall Street Reality Check", body)
         self.assertTrue(session.urls[2].startswith(m.SPN_STATUS_URL))
+
+
+class TestCleanHtmlToMarkdownP4(unittest.TestCase):
+    """P4 (2026-11-25): the shared cleaner's text-share rule and the
+    thin-fallback split between the archived-copy path (fallback) and live
+    read-mode Obscura (raise, chain falls through)."""
+
+    def _page(self, article_html: str, chrome_paragraphs: int = 30) -> str:
+        chrome = "".join(
+            f"<p>Chrome filler sentence number {i} with some words.</p>"
+            for i in range(chrome_paragraphs)
+        )
+        return (
+            "<html><head><title>T</title></head><body>"
+            f"<nav><a href='/1'>Home</a> <a href='/2'>Archive</a></nav>"
+            f"{chrome}"
+            f"<article>{article_html}</article>"
+            "<footer>(c) Example</footer></body></html>"
+        )
+
+    def test_article_body_rich_enough_is_extracted(self):
+        html = self._page("<h2>Real</h2>" + "<p>Real article content sentence. </p>" * 40)
+        md = m._clean_html_to_markdown(html, thin_fallback_to_document=False)
+        self.assertIn("Real article content sentence.", md)
+        self.assertNotIn("Chrome filler", md)
+        self.assertNotIn("(c) Example", md)
+
+    def test_article_thin_relative_to_chrome_falls_back(self):
+        # A 2-sentence "article" on a chrome-heavy page: its text share is
+        # way below min_text_share, so the cleaner must NOT adopt it.
+        html = self._page("<p>Two thin sentences only.</p>", chrome_paragraphs=40)
+        md = m._clean_html_to_markdown(html, thin_fallback_to_document=True)
+        # Archive path: whole-document fallback (content preserved).
+        self.assertIn("Two thin sentences only.", md)
+        self.assertIn("Chrome filler", md)
+        # Live path: same input RAISES (chain falls through to next scraper).
+        with self.assertRaises(ValueError):
+            m._clean_html_to_markdown(html, thin_fallback_to_document=False)
+
+    def test_article_absent_live_path_raises_when_residue_thin(self):
+        # No <article>/<main> at all: whole-document conversion is the only
+        # option; when even that is under 200 chars, the live path raises.
+        html = "<html><body><p>tiny</p></body></html>"
+        with self.assertRaises(ValueError):
+            m._clean_html_to_markdown(html, thin_fallback_to_document=False)
+
+    def test_article_dominant_share_adopted_even_if_not_huge(self):
+        # Small page, but the article IS the page (well above 15% share):
+        # adopted without hesitation.
+        html = self._page("<p>" + "Dominant article text. " * 30 + "</p>", chrome_paragraphs=2)
+        md = m._clean_html_to_markdown(html, thin_fallback_to_document=False)
+        self.assertIn("Dominant article text.", md)
+        self.assertNotIn("Chrome filler", md)
 
 
 if __name__ == "__main__":

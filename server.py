@@ -2,11 +2,15 @@
 """Searchie FastAPI server — in-process research sub-agent (F1)."""
 
 import asyncio
+import hashlib
 import logging
 import os
+import socket
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional, Literal
 
@@ -38,6 +42,7 @@ _page_reader = page_reader.PageReader()
 # persistent aiohttp session, AsyncOpenAI client, and (in C1) the
 # cross-request result cache.
 from mega_research_sub_agent import MegaResearchSubAgent, run_research  # noqa: E402
+import mega_research_sub_agent  # noqa: E402  (module ref: stage-hook wiring)
 from deep_research import DeepResearchController, deep_config, DEEP_RUN_DIR  # noqa: E402
 
 # Prometheus metrics (E2). Imported lazily so that the prometheus_client
@@ -100,7 +105,7 @@ if _log_file:
 
 try:
     from fastapi import FastAPI, HTTPException, Request
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, ConfigDict, Field
 except ImportError:
     # Fallback imports with defaults for type checking / inspection tools (e.g. Claude Code IDE)
     class _MissingClass:
@@ -117,6 +122,18 @@ except ImportError:
 
 class ChatRequest(BaseModel):
     """Payload from another agent."""
+
+    # P2.4 (2026-11-25): pydantic v2 ConfigDict — class Config is deprecated
+    # and warned on every doomed-spawn startup (see the 375MB log incident).
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "sender": "Memorosa",
+                "query": "recent developments in CRISPR gene therapy 2025",
+            }
+        }
+    )
+
     sender: str = Field(description="Name/ID of the calling agent for logging")
     query: str = Field(..., min_length=1, max_length=2048, description="Research question or a single HTTP(S) URL")
     mode: Literal["auto", "research", "read", "deep"] = "auto"
@@ -124,14 +141,17 @@ class ChatRequest(BaseModel):
         default=None,
         description="(POST /research only) resume a persisted deep run by run_id",
     )
-
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "sender": "Memorosa",
-                "query": "recent developments in CRISPR gene therapy 2025"
-            }
-        }
+    # P3.2 (2026-11-25): per-request deep budget overrides. Effective on
+    # POST /research and /chat mode=deep; clamped to the server's env
+    # ceilings (SEARCHIE_DEEP_MAX_ROUNDS / _MAX_URLS), never above them.
+    max_rounds: Optional[int] = Field(
+        default=None, ge=1, le=1000,
+        description="(deep mode) override the round budget, clamped to the server ceiling",
+    )
+    max_urls: Optional[int] = Field(
+        default=None, ge=1, le=100000,
+        description="(deep mode) override the URL-scrape budget, clamped to the server ceiling",
+    )
 
 
 class PageContent(BaseModel):
@@ -208,17 +228,10 @@ class DeepJobCreated(BaseModel):
 
 class DeepJobStatus(BaseModel):
     """Response to GET /research/{job_id}."""
-    job_id: str
-    status: Literal["queued", "running", "done", "error"]
-    query: str
-    created_at: float = Field(description="unix seconds when the job was accepted")
-    progress: Optional[dict] = Field(default=None, description="Live progress snapshot while running (round, facts, sources, ...)")
-    result: Optional[dict] = Field(default=None, description="Full SearchieResponse payload once status=done")
-    error: Optional[str] = Field(default=None, description="Error message once status=error")
-    finished_at: Optional[float] = Field(default=None, description="unix seconds when the job finished (done or error)")
 
-    class Config:
-        json_schema_extra = {
+    # P2.4 (2026-11-25): pydantic v2 ConfigDict (class Config deprecated).
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "consolidated_facts": [
                     "CRISPR gene therapy made a breakthrough in treating sickle cell disease using ExaGenesis's experimental drug...",
@@ -228,6 +241,16 @@ class DeepJobStatus(BaseModel):
                 "meta": {"engines": {"wikipedia": "ok", "tavily": "ok", "exa": "ok", "jina": ["ok"]}},
             }
         }
+    )
+
+    job_id: str
+    status: Literal["queued", "running", "done", "error"]
+    query: str
+    created_at: float = Field(description="unix seconds when the job was accepted")
+    progress: Optional[dict] = Field(default=None, description="Live progress snapshot while running (round, facts, sources, ...)")
+    result: Optional[dict] = Field(default=None, description="Full SearchieResponse payload once status=done")
+    error: Optional[str] = Field(default=None, description="Error message once status=error")
+    finished_at: Optional[float] = Field(default=None, description="unix seconds when the job finished (done or error)")
 
 
 # --- Server lifecycle ---------------------------------------------------------
@@ -407,6 +430,72 @@ def _release_research_slot() -> None:
         sem.release()
 
 
+# --- P2.1: dedicated deep-research admission (2026-11-25) ---------------------
+# Deep runs hold a slot for 5-15 minutes; sharing /chat's research semaphore
+# meant two concurrent deep jobs starved interactive sweeps until the queue
+# timeout fired. Deep jobs get their own (default 1-slot) lane instead.
+SEARCHIE_DEEP_CONCURRENCY = int(os.environ.get("SEARCHIE_DEEP_CONCURRENCY", "1"))
+SEARCHIE_DEEP_QUEUE_TIMEOUT = int(os.environ.get("SEARCHIE_DEEP_QUEUE_TIMEOUT", "900"))
+
+_deep_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def get_deep_semaphore() -> Optional[asyncio.Semaphore]:
+    """Return the deep-research semaphore, creating it lazily (0 disables)."""
+    global _deep_semaphore
+    if SEARCHIE_DEEP_CONCURRENCY <= 0:
+        return None
+    if _deep_semaphore is None:
+        _deep_semaphore = asyncio.Semaphore(SEARCHIE_DEEP_CONCURRENCY)
+    return _deep_semaphore
+
+
+async def _acquire_deep_slot() -> bool:
+    """Acquire a deep-research slot within the deep queue timeout."""
+    sem = get_deep_semaphore()
+    if sem is None:
+        return True
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=SEARCHIE_DEEP_QUEUE_TIMEOUT)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+def _release_deep_slot() -> None:
+    sem = get_deep_semaphore()
+    if sem is not None:
+        sem.release()
+
+
+# --- P2.4: workflow stage telemetry (for /health/queue) -----------------------
+# Tracks the current phase (admitted / sweep:engines / sweep:scrape / compress
+# / deep:roundN) of each active research workflow. Keys are truncated SHA-1
+# hashes of the cache key — /health/queue must not expose prompts.
+_active_stages: dict[str, dict] = {}
+_stage_key_ctx: ContextVar[Optional[str]] = ContextVar("searchie_stage_key", default=None)
+
+
+def _stage_hook(stage: str) -> None:
+    """Installed as mega_research_sub_agent.STAGE_HOOK; phase boundaries."""
+    key = _stage_key_ctx.get()
+    if not key:
+        return
+    entry = _active_stages.get(key)
+    if entry is not None:
+        entry["stage"] = stage
+        entry["stage_since"] = time.time()
+
+
+# Wire the hook into the research module.
+mega_research_sub_agent.STAGE_HOOK = _stage_hook
+
+
+def _stage_key_for(research_key: str) -> str:
+    """Hash a cache key into a short, prompt-free stage id."""
+    return hashlib.sha1(research_key.encode()).hexdigest()[:10]
+
+
 # --- In-flight task registry (Phase 2) -------------------------------------
 # Maps research keys to asyncio.Tasks so that identical simultaneous queries
 # share a single research workflow instead of each running independently.
@@ -495,8 +584,35 @@ def _normalize_query_for_cache(query: str) -> str:
     return " ".join(query.lower().split())
 
 
-def _make_cache_key(sender: str, query: str) -> str:
-    return f"{sender}|{_normalize_query_for_cache(query)}"
+def _make_cache_key(query: str) -> str:
+    """Cache/dedup key for a research query.
+
+    P2.2 (2026-11-25): the sender was dropped from the key — web facts don't
+    depend on who asked, so a query researched for one agent is a cache hit
+    (and a shareable in-flight task) for another. Per-sender concerns — rate
+    limiting and metrics — still use the sender directly.
+    """
+    return _normalize_query_for_cache(query)
+
+
+def _deep_cache_key(query: str, max_rounds: Optional[int] = None,
+                    max_urls: Optional[int] = None) -> str:
+    """Deep result-cache key (P3.2). Non-default budget overrides join the
+    key so a quick 2-round pass never serves (or shadows) a full-depth run."""
+    key = f"{_make_cache_key(query)}|deep"
+    if max_rounds is not None or max_urls is not None:
+        key += f"|r{max_rounds or ''}u{max_urls or ''}"
+    return key
+
+
+def _deep_config_for(body: "ChatRequest") -> dict:
+    """Deep budget config with per-request overrides clamped to env ceilings (P3.2)."""
+    cfg = deep_config()
+    if body.max_rounds is not None:
+        cfg["max_rounds"] = max(1, min(int(body.max_rounds), cfg["max_rounds"]))
+    if body.max_urls is not None:
+        cfg["max_urls"] = max(1, min(int(body.max_urls), cfg["max_urls"]))
+    return cfg
 
 
 async def _cache_get(key: str):
@@ -629,6 +745,10 @@ if _PROMETHEUS_AVAILABLE:
         "searchie_deep_jobs_total",
         "Deep-research jobs by outcome.",
         labelnames=("sender", "outcome"),  # outcome: success | error | queue_timeout | cancelled
+    )
+    DEEP_ACTIVE = Gauge(
+        "searchie_deep_active",
+        "Number of currently active deep-research jobs.",
     )
     DEEP_ROUNDS = Histogram(
         "searchie_deep_rounds",
@@ -767,6 +887,21 @@ async def health_queue():
     active_research = len([t for t in _inflight_tasks.values() if not t.done()])
     # Count active scrapers (approximate)
     active_scrapers = 0  # Would need to track this in the scraper code
+    # P2.4: active single-URL reads (dedup queue depth of the page reader)
+    active_reads = len(_page_reader.tasks)
+    # P2.4: workflow stage telemetry — current phase + elapsed per active
+    # workflow. Keys are SHA-1 prefixes; prompts/queries are never exposed.
+    now_ts = time.time()
+    active_stages = [
+        {
+            "id": key,
+            "sender": entry.get("sender"),
+            "stage": entry.get("stage"),
+            "stage_seconds": round(now_ts - entry.get("stage_since", now_ts), 1),
+            "elapsed_seconds": round(now_ts - entry.get("since", now_ts), 1),
+        }
+        for key, entry in list(_active_stages.items())
+    ]
     # Cache size
     cache_entries = await _cache_size() if _cache_is_enabled() else 0
     # Rate limiter bucket count
@@ -774,10 +909,15 @@ async def health_queue():
 
     body = {
         "active_research_tasks": active_research,
+        "active_deep_jobs": len([j for j in _deep_jobs.values() if j["status"] in ("queued", "running")]),
+        "active_reads": active_reads,
+        "active_stages": active_stages,
         "cache_entries": cache_entries,
         "rate_limiter_buckets": rate_limiter_buckets,
         "research_concurrency": SEARCHIE_RESEARCH_CONCURRENCY,
         "research_queue_timeout": SEARCHIE_RESEARCH_QUEUE_TIMEOUT,
+        "deep_concurrency": SEARCHIE_DEEP_CONCURRENCY,
+        "deep_queue_timeout": SEARCHIE_DEEP_QUEUE_TIMEOUT,
         "cache_ttl": SEARCHIE_CACHE_TTL if _cache_is_enabled() else 0,
         "cache_max_size": SEARCHIE_CACHE_MAX_SIZE,
     }
@@ -813,7 +953,11 @@ async def health_ready():
         else {"status": "skipped", "reason": "EXA_API_KEY not set; engine will be skipped"}
     )
     checks["llm_endpoint"] = (
-        {"status": "ok", "url": os.environ.get("OPENAI_BASE_URL", "http://localhost:8080/v1")}
+        # D-cleanup (2026-11-26): reuse the agent module's REQUIRED config
+        # constants — the old duplicate os.environ.get() read here carried its
+        # own stale fallback (localhost:8080 / qwen3.6) that could drift from
+        # what the agent actually uses.
+        {"status": "ok", "url": mega_research_sub_agent.OPENAI_BASE_URL}
     )
 
     body = {
@@ -838,9 +982,11 @@ async def health_probe(request: Request):
         )
     from openai import AsyncOpenAI
 
-    base_url = os.environ.get("OPENAI_BASE_URL", "http://localhost:8080/v1")
-    api_key = os.environ.get("OPENAI_API_KEY", "ollama")
-    model = os.environ.get("SEARCHIE_MODEL", "qwen3.6:27b-q6-mtp")
+    # D-cleanup (2026-11-26): probe the EXACT config the research agent uses
+    # (required env constants from the mega module) — no private fallbacks.
+    base_url = mega_research_sub_agent.OPENAI_BASE_URL
+    api_key = mega_research_sub_agent.OPENAI_API_KEY
+    model = mega_research_sub_agent.MODEL_NAME
     # Phase 8: Optional authentication for health probes
     probe_token = os.environ.get("SEARCHIE_HEALTH_PROBE_TOKEN")
     if probe_token:
@@ -1024,41 +1170,60 @@ async def _deep_jobs_cleanup() -> int:
 
 
 async def _deep_job_worker(job_id: str, sender: str, query: str,
-                           resume_path: Optional[str] = None) -> None:
+                           resume_path: Optional[str] = None,
+                           config: Optional[dict] = None,
+                           cache_key: Optional[str] = None) -> None:
     """Background worker for one deep-research job.
 
-    Acquires a research slot (so deep jobs can't starve /chat research),
-    runs the controller, and stores plain-data snapshots into the job
-    record. Never raises: every failure path lands in job["error"].
+    Acquires a deep slot (P2.1: the dedicated deep lane, so deep jobs can't
+    starve /chat research), runs the controller, and stores plain-data
+    snapshots into the job record. Never raises: every failure path lands in
+    job["error"].
     """
     job = _deep_jobs.get(job_id)
     if job is None:
         return
+    # P2.4: stage telemetry — hashed key, visible in /health/queue.
+    stage_key = _stage_key_for(f"deep-job:{job_id}")
+    _stage_key_ctx.set(stage_key)
+    now_wall = time.time()
+    _active_stages.setdefault(stage_key, {
+        "sender": _normalize_sender_for_metrics(sender),
+        "stage": "deep:queued",
+        "since": now_wall,
+        "stage_since": now_wall,
+    })
     slot_acquired = False
     t0 = time.monotonic()
     try:
-        acquired = await _acquire_research_slot()
+        acquired = await _acquire_deep_slot()
         slot_acquired = bool(acquired)
         if not acquired:
-            logger.warning("[%s] Deep job %s: research queue timeout", sender, job_id)
-            job.update(status="error", error=f"Research queue timeout ({SEARCHIE_RESEARCH_QUEUE_TIMEOUT}s)",
+            logger.warning("[%s] Deep job %s: deep queue timeout", sender, job_id)
+            job.update(status="error", error=f"Research queue timeout ({SEARCHIE_DEEP_QUEUE_TIMEOUT}s)",
                        finished_at=time.time())
             if _PROMETHEUS_AVAILABLE:
                 DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="queue_timeout").inc()
             return
         if _PROMETHEUS_AVAILABLE:
-            RESEARCH_ACTIVE.inc()
+            DEEP_ACTIVE.inc()
         job["status"] = "running"
-        logger.info("[%s] Deep job %s: starting (%d rounds max)", sender, job_id, deep_config()["max_rounds"])
+        run_cfg = config or deep_config()
+        logger.info("[%s] Deep job %s: starting (%d rounds max)", sender, job_id, run_cfg["max_rounds"])
         agent = get_agent()
         if resume_path:
             logger.info("[%s] Deep job %s: resuming from %s", sender, job_id, resume_path)
-            controller = DeepResearchController.from_saved(agent, resume_path, config=deep_config())
+            controller = DeepResearchController.from_saved(agent, resume_path, config=run_cfg)
         else:
-            controller = DeepResearchController(agent, query, config=deep_config(), run_id=job_id)
+            controller = DeepResearchController(agent, query, config=run_cfg, run_id=job_id)
 
         def _on_progress(progress: dict) -> None:
             job["progress"] = progress
+            # P2.4: reflect the round in the stage table.
+            entry = _active_stages.get(stage_key)
+            if entry is not None and isinstance(progress, dict) and progress.get("round"):
+                entry["stage"] = f"deep:round{progress.get('round')}"
+                entry["stage_since"] = time.time()
 
         controller.progress_callback = _on_progress
         result = await controller.run()
@@ -1071,7 +1236,7 @@ async def _deep_job_worker(job_id: str, sender: str, query: str,
         # query (via POST /research or /chat mode=deep) is served instantly.
         try:
             await _cache_put(
-                f"{_make_cache_key(sender, query)}|deep",
+                cache_key or _deep_cache_key(query),
                 resp.model_dump(exclude={"elapsed_seconds"}),
             )
             if _PROMETHEUS_AVAILABLE:
@@ -1099,10 +1264,11 @@ async def _deep_job_worker(job_id: str, sender: str, query: str,
         if _PROMETHEUS_AVAILABLE:
             DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="error").inc()
     finally:
+        _active_stages.pop(stage_key, None)
         if slot_acquired:
-            _release_research_slot()
+            _release_deep_slot()
             if _PROMETHEUS_AVAILABLE:
-                RESEARCH_ACTIVE.dec()
+                DEEP_ACTIVE.dec()
 
 
 @app.post(
@@ -1162,7 +1328,7 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
     if mode == "read":
         started = time.monotonic()
         try:
-            result = await _page_reader.read(sender, query)
+            result = await _page_reader.read(query)
             response = SearchieResponse(**searchie_utils.sanitize_response_keys(result))
         except (page_reader.PageReadError, asyncio.TimeoutError) as exc:
             response = SearchieResponse(mode="read", error=str(exc) or "Page read timed out")
@@ -1181,11 +1347,12 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
 
     # C1: Check the result cache before spawning the sub-agent. A hit returns
     # the previous response in microseconds instead of seconds/minutes.
-    cache_key = _make_cache_key(sender, query)
+    # P2.2: keys are query-based (cross-sender sharing); P3.2: deep keys
+    # carry non-default budget overrides.
     if deep_mode:
-        # A deep report and a quick research result for the same query are
-        # different artifacts — keep their cache and in-flight keys apart.
-        cache_key = f"{cache_key}|deep"
+        cache_key = _deep_cache_key(query, chat_request.max_rounds, chat_request.max_urls)
+    else:
+        cache_key = _make_cache_key(query)
     cache_hit = await _cache_get(cache_key)
     if cache_hit is not None:
         cached_payload, age = cache_hit
@@ -1207,29 +1374,39 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
         CACHE_MISSES.labels(sender=_normalize_sender_for_metrics(sender)).inc()
 
     # --- Phase 1: Research admission control ----------------------------------
-    # Acquire a research slot before starting the full workflow. This limits
-    # how many concurrent research sweeps can run, protecting external APIs,
-    # scrapers, CPU, memory, and subprocesses.
-    # Cache hits (handled above) do NOT consume a research slot.
+    # Acquire a slot before starting the full workflow. This limits how many
+    # concurrent research sweeps can run, protecting external APIs, scrapers,
+    # CPU, memory, and subprocesses. P2.1: deep runs use their own lane —
+    # they hold a slot for minutes and must not starve interactive /chat.
+    # Cache hits (handled above) do NOT consume a slot.
     research_acquired = False
     queue_wait_start = time.monotonic()
     try:
-        research_acquired = await _acquire_research_slot()
+        if deep_mode:
+            research_acquired = await _acquire_deep_slot()
+            admission_timeout = SEARCHIE_DEEP_QUEUE_TIMEOUT
+        else:
+            research_acquired = await _acquire_research_slot()
+            admission_timeout = SEARCHIE_RESEARCH_QUEUE_TIMEOUT
         if not research_acquired:
             logger.warning(
-                "[%s] Research admission timeout after %ds; rejecting request", sender, SEARCHIE_RESEARCH_QUEUE_TIMEOUT,
+                "[%s] %s admission timeout after %ds; rejecting request",
+                sender, "Deep research" if deep_mode else "Research", admission_timeout,
             )
             if _PROMETHEUS_AVAILABLE:
                 REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="research_admission_timeout").inc()
             return SearchieResponse(
-                error=f"Research queue timeout ({SEARCHIE_RESEARCH_QUEUE_TIMEOUT}s). Server is busy; please retry.",
+                error=f"{'Deep research' if deep_mode else 'Research'} queue timeout ({admission_timeout}s). Server is busy; please retry.",
                 elapsed_seconds=round(time.monotonic() - queue_wait_start, 2),
             )
         queue_wait = time.monotonic() - queue_wait_start
         if _PROMETHEUS_AVAILABLE:
             RESEARCH_QUEUE_WAIT.observe(queue_wait)
-            RESEARCH_ACTIVE.inc()
-            logger.info("[%s] Acquired research slot (queue wait %.1fs)", sender, queue_wait)
+            if deep_mode:
+                DEEP_ACTIVE.inc()
+            else:
+                RESEARCH_ACTIVE.inc()
+            logger.info("[%s] Acquired %s slot (queue wait %.1fs)", sender, "deep" if deep_mode else "research", queue_wait)
     except Exception as e:
         logger.error("[%s] Error acquiring research slot: %s", sender, e)
         if _PROMETHEUS_AVAILABLE:
@@ -1237,6 +1414,18 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
         return SearchieResponse(error=f"Research admission error: {e}")
 
     t0 = time.monotonic()
+
+    # P2.4: register this workflow in the stage-telemetry table so
+    # /health/queue can show what's running (hashed key, never the query).
+    stage_key = _stage_key_for(cache_key)
+    _stage_key_ctx.set(stage_key)
+    now_wall = time.time()
+    _active_stages.setdefault(stage_key, {
+        "sender": _normalize_sender_for_metrics(sender),
+        "stage": "deep:queued" if deep_mode else "admitted",
+        "since": now_wall,
+        "stage_since": now_wall,
+    })
 
     # --- Phase 2: In-flight task deduplication --------------------------------
     # If an identical query is already being researched, await the shared task
@@ -1263,7 +1452,7 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
         # (SEARCHIE_TIMEOUT) still bounds the whole thing, so the deep
         # wall-clock budget must stay below it.
         if deep_mode:
-            cfg = deep_config()
+            cfg = _deep_config_for(chat_request)
             if cfg["max_seconds"] >= SEARCHIE_TIMEOUT:
                 logger.warning(
                     "[%s] Deep budget %.0fs >= server timeout %.0fs; the outer "
@@ -1383,11 +1572,19 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
             # Phase 6: Remove this caller from the owner set.
             # If no owners remain, the task will be cancelled by _remove_inflight_owner.
             _remove_inflight_owner(research_key, caller_id)
-            # Release research slot
+            # P2.4: drop the stage-telemetry entry for this workflow.
+            _active_stages.pop(stage_key, None)
+            # Release the appropriate slot (P2.1: deep runs use the deep lane).
             if research_acquired:
-                _release_research_slot()
+                if deep_mode:
+                    _release_deep_slot()
+                else:
+                    _release_research_slot()
                 if _PROMETHEUS_AVAILABLE:
-                    RESEARCH_ACTIVE.dec()
+                    if deep_mode:
+                        DEEP_ACTIVE.dec()
+                    else:
+                        RESEARCH_ACTIVE.dec()
             logger.info("[%s] Released research slot (dedup path)", sender)
 
     # No existing task; create a new one
@@ -1490,11 +1687,19 @@ async def chat(request: Request, chat_request: ChatRequest) -> SearchieResponse:
             REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="error").inc()
         return SearchieResponse(error=f"Unexpected error: {exc}")
     finally:
-        # Phase 1: Always release the research slot, regardless of success/error/timeout
+        # Phase 1: Always release the slot, regardless of success/error/timeout.
+        # P2.4: drop the stage-telemetry entry.
+        _active_stages.pop(stage_key, None)
         if research_acquired:
-            _release_research_slot()
+            if deep_mode:
+                _release_deep_slot()
+            else:
+                _release_research_slot()
             if _PROMETHEUS_AVAILABLE:
-                RESEARCH_ACTIVE.dec()
+                if deep_mode:
+                    DEEP_ACTIVE.dec()
+                else:
+                    RESEARCH_ACTIVE.dec()
             logger.info("[%s] Released research slot", sender)
 
 
@@ -1551,8 +1756,9 @@ async def create_research_job(request: Request, body: ChatRequest) -> DeepJobCre
         resume_path = str(candidate)
 
     # Chunk 6: cache retrieval — a repeat deep query is answered instantly.
-    # The worker stores deep results under the sender|query|deep cache key.
-    deep_cache_key = f"{_make_cache_key(sender, query)}|deep"
+    # The worker stores deep results under the query|deep cache key (P3.2:
+    # non-default budget overrides join the key).
+    deep_cache_key = _deep_cache_key(query, body.max_rounds, body.max_urls)
     cached = await _cache_get(deep_cache_key) if resume_path is None else None
     job_id = _create_deep_job(sender, query)
     if cached is not None:
@@ -1576,7 +1782,10 @@ async def create_research_job(request: Request, body: ChatRequest) -> DeepJobCre
             DEEP_JOBS.labels(sender=_normalize_sender_for_metrics(sender), outcome="cache_hit").inc()
         return DeepJobCreated(job_id=job_id, status="done", poll=f"/research/{job_id}")
 
-    asyncio.create_task(_deep_job_worker(job_id, sender, query, resume_path))
+    asyncio.create_task(_deep_job_worker(
+        job_id, sender, query, resume_path,
+        config=_deep_config_for(body), cache_key=deep_cache_key,
+    ))
     logger.info("[%s] Deep research job created: %s (%d chars)", sender, job_id, len(query))
     if _PROMETHEUS_AVAILABLE:
         REQUEST_COUNT.labels(sender=_normalize_sender_for_metrics(sender), outcome="deep_job_created").inc()
@@ -1777,6 +1986,31 @@ if _PROMETHEUS_AVAILABLE:
 
 # --- Main ---------------------------------------------------------------------
 
+
+class _HealthAccessLogFilter(logging.Filter):
+    """P2.4: drop 200 GET /health access lines — liveness probes spammed the
+    nohup log (hundreds of thousands of lines between real events)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            return '"GET /health HTTP/1.1" 200' not in record.getMessage()
+        except Exception:  # noqa: BLE001 — a broken log record must still log
+            return True
+
+
+def _port_busy(host: str, port: int) -> bool:
+    """True when something already accepts connections on host:port (P2.4).
+
+    The Sagent reaper respawned Searchie into a bind-failure loop ~10,000
+    times while the external nohup instance held the port — each doomed spawn
+    ran full FastAPI startup before ERRORing. Fail fast with one line.
+    """
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        return s.connect_ex((probe_host, port)) == 0
+
+
 if __name__ == "__main__":
     import uvicorn
     # CRITICAL: Unset PYTHONPATH to prevent the Hermes sandbox from injecting
@@ -1786,5 +2020,17 @@ if __name__ == "__main__":
     orig_env.pop("PYTHONPATH", None)
     host = os.environ.get("SEARCHIE_HOST", "0.0.0.0")
     port = int(os.environ.get("SEARCHIE_PORT", "21000"))
+    # P2.4: fail fast when another instance owns the port. Re-check once to
+    # tolerate a just-killed predecessor still releasing the socket.
+    if _port_busy(host, port):
+        time.sleep(2)
+        if _port_busy(host, port):
+            logger.error(
+                "[STARTUP] Port %d already in use — another Searchie instance "
+                "is serving. Exiting instead of logging a doomed bind loop.", port,
+            )
+            sys.exit(0)
+    # P2.4: quiet the liveness-probe access spam (health endpoint only).
+    logging.getLogger("uvicorn.access").addFilter(_HealthAccessLogFilter())
     logger.info("[STARTUP] Searchie API listening on %s:%d …", host, port)
     uvicorn.run(app, host=host, port=port, log_level="info")

@@ -23,6 +23,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import _bootstrap_env  # noqa: E402,F401  (required LLM env for public-tree runs)
+
 import deep_research  # noqa: E402
 from deep_research import (  # noqa: E402
     DeepResearchController,
@@ -84,7 +86,7 @@ class ScriptedController(DeepResearchController):
     async def _generate_queries(self):
         return list(self._fake_queries(self.state.round))
 
-    async def _extract_new_facts(self, pages):
+    async def _extract_new_facts(self, pages, valid_indices=None):
         res = self._fake_extracts(pages)
         if asyncio.iscoroutine(res):
             res = await res
@@ -275,19 +277,46 @@ class TestLoopTermination(unittest.IsolatedAsyncioTestCase):
         self.assertIn("without new facts", result["stop_reason"])
 
     async def test_dithering_reflector_stops_before_budget_burn(self):
-        # A dithering reflector: insufficient every round but never a NEW
-        # question — must stop after 2 consecutive insufficient verdicts,
-        # well before max_rounds.
+        # D1.4: the standalone dithering stop is GONE (it was unreachable once
+        # productive rounds reset the counter, and it stopped run 8974fc08b83f
+        # at round 2 of 5 while facts were flowing). A reflector that repeats
+        # the same old question with NO new facts is caught by the mechanical
+        # "2 consecutive rounds without new facts" stop instead.
         c = make_controller(
             queries=lambda r: [f"q{r + 1}"],
-            extracts=lambda p: {"new_facts": [{"text": f"fact {len(p)}", "citations": []}]},
+            extracts=lambda p: {"new_facts": []},
             reflections=lambda r: {"sufficient": False, "missing": ["same old question"]},
             report=lambda: {},
             config={**deep_config(), "max_rounds": 10},
         )
         result = await c.run()
-        self.assertEqual(result["rounds_used"], 2)
-        self.assertIn("dithering", result["stop_reason"])
+        self.assertIn("without new facts", result["stop_reason"])
+        self.assertLessEqual(result["rounds_used"], 3)
+
+    async def test_dithering_never_fires_while_facts_flow(self):
+        # D1.4 correction: a reflector that repeats the SAME old question but
+        # whose rounds keep extracting new facts is NOT a stall — the loop
+        # is making progress. Runs to max_rounds instead of stopping early
+        # (live: run 8974fc08b83f used to die at round 2 of 5 this way).
+        # Unique facts per round (a repeated fact would make the round count
+        # as factless via dedup — corroboration, not progress).
+        extract_n = {"n": 0}
+
+        def _unique_extract(pages):
+            extract_n["n"] += 1
+            return {"new_facts": [{"text": f"fact {extract_n['n']}", "citations": []}]}
+
+        c = make_controller(
+            queries=lambda r: [f"q{r + 1}"],
+            extracts=_unique_extract,
+            reflections=lambda r: {"sufficient": False, "missing": ["same old question"]},
+            report=lambda: {},
+            config={**deep_config(), "max_rounds": 3},
+        )
+        result = await c.run()
+        self.assertEqual(result["rounds_used"], 3)
+        self.assertIn("max_rounds", result["stop_reason"])
+        self.assertEqual(c.state.consecutive_insufficient, 0)
 
     async def test_dithering_guardrail_allows_new_questions(self):
         # Same as above but the reflector produces a NEW question each round:
@@ -343,11 +372,13 @@ class TestLoopMechanics(unittest.IsolatedAsyncioTestCase):
             urls_for_query=lambda q: ["https://shared.test/one", "https://shared.test/two"],
         )
         result = await c.run()
-        # Round 1 scrapes both URLs once; round 2's generator re-issues the
-        # same queries, dedup catches them and the loop stops — no re-scrape.
+        # Round 1 scrapes both URLs once (forward rank order — D1.1 replaced
+        # the rank-inverting reversed() slice); round 2's generator re-issues
+        # the same queries, dedup catches them and the loop stops — no
+        # re-scrape.
         self.assertEqual(result["rounds_used"], 1)
         self.assertEqual(result["stop_reason"], "no new queries to issue")
-        self.assertEqual(c.scraped_batches[0], ["https://shared.test/two", "https://shared.test/one"])
+        self.assertEqual(c.scraped_batches[0], ["https://shared.test/one", "https://shared.test/two"])
         self.assertEqual(c.state.urls_scraped, 2)
         self.assertEqual(c.state.visited_urls, {"https://shared.test/one", "https://shared.test/two"})
 
@@ -361,12 +392,14 @@ class TestLoopMechanics(unittest.IsolatedAsyncioTestCase):
             urls_for_query=lambda q: [f"https://src.test/{i}" for i in range(5)],
         )
         result = await c.run()
-        # Round 1 scrapes the 2 newest of the 5 discovered; round 2 picks up
-        # the next 2 from the unscraped pool (newest first). Rounds 3+ have
-        # nothing left to scrape → two factless rounds → mechanical stop
-        # (which fires before the generator runs out of fresh queries).
-        self.assertEqual(c.scraped_batches[0], ["https://src.test/4", "https://src.test/3"])
-        self.assertEqual(c.scraped_batches[1], ["https://src.test/2", "https://src.test/1"])
+        # D1.1: selection is FORWARD engine-rank order (the old reversed()
+        # slice scraped rank 4→3 first, skipping Tavily #1-#3 + Exa #1 in
+        # every historical run). Round 1 scrapes the top 2 of the 5
+        # discovered; round 2 picks up the next 2. Rounds 3+ have nothing
+        # left to scrape → two factless rounds → mechanical stop (which
+        # fires before the generator runs out of fresh queries).
+        self.assertEqual(c.scraped_batches[0], ["https://src.test/0", "https://src.test/1"])
+        self.assertEqual(c.scraped_batches[1], ["https://src.test/2", "https://src.test/3"])
         self.assertEqual(len(result["state"]["url_index"]), 5)
         self.assertIn("without new facts", result["stop_reason"])
 
@@ -616,12 +649,33 @@ class TestPromptPhases(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["sufficient"], False)
         self.assertEqual(out["reason"], "reflector unavailable")
 
-    async def test_write_report_appends_programmatic_sources(self):
-        c = self.make(lambda u, s: '{"title": "T", "summary": "s", "report_markdown": "# T\\nbody [1]", "open_gaps": []}')
+    async def test_write_report_scopes_sources_to_cited_facts(self):
+        # D1.3: the SOURCES block / out['sources'] list ONLY sources that an
+        # extracted fact referenced, and the report's invented markers are
+        # stripped (live: the writer cited unscraped URLs by slug).
+        c = self.make(lambda u, s: '{"title": "T", "summary": "s", "report_markdown": "# T\\nbody [1] and [5].", "open_gaps": []}')
+        c.state.url_index = ["https://a", "https://b"]
+        c.state.facts = [ResearchFact(text="a fact", citations=[1], round=1)]
+        out = await c._write_report()
+        self.assertEqual(out["sources"], ["https://a"])  # [b] never cited by a fact
+        self.assertIn("[1]", out["report_markdown"])
+        self.assertNotIn("[5]", out["report_markdown"])
+        self.assertIn("body [1] and.", out["report_markdown"])  # invented [5] stripped, space collapsed
+        self.assertEqual(out["title"], "T")
+        user = c.agent.calls[0]["messages"][1]["content"]
+        self.assertIn("  [1] https://a", user)
+        self.assertNotIn("https://b", user)  # unscraped source hidden from the writer
+
+    async def test_write_report_zero_facts_skips_llm(self):
+        # D1.3: zero facts → NO report LLM call at all (a report written from
+        # model weights is a hallucination; live: run 8f181af09c75).
+        c = self.make(lambda u, s: '{"title": "HALLUCINATED", "summary": "s", "report_markdown": "# H", "open_gaps": []}')
         c.state.url_index = ["https://a", "https://b"]
         out = await c._write_report()
-        self.assertEqual(out["sources"], ["https://a", "https://b"])
-        self.assertEqual(out["title"], "T")
+        self.assertEqual(len(c.agent.calls), 0)  # writer never invoked
+        self.assertNotEqual(out.get("title"), "HALLUCINATED")
+        self.assertEqual(out["sources"], [])
+        self.assertIn("No facts were extracted", out["report_markdown"])
 
     async def test_write_report_fallback_on_garbage(self):
         c = self.make(lambda u, s: "not json")
@@ -635,8 +689,7 @@ class TestPromptPhases(unittest.IsolatedAsyncioTestCase):
     async def test_full_loop_with_mock_llm_end_to_end(self):
         # A complete run with a scripted LLM that plans, extracts, and
         # eventually reports — proves the Chunk 3 wiring through the
-        # Chunk 2 loop. The responder routes by prompt content (not call
-        # order) because extraction runs once per query in a round.
+        # Chunk 2 loop. Extraction is batched per round (D1.1).
         counts = {"plan": 0, "extract": 0, "reflect": 0}
 
         def responder(user, system):
@@ -649,16 +702,14 @@ class TestPromptPhases(unittest.IsolatedAsyncioTestCase):
                 counts["extract"] += 1
                 if counts["extract"] == 1:
                     return '{"new_facts": [{"text": "Trial X succeeded", "citations": [1]}], "contradictions": [], "new_urls_worth_visiting": []}'
-                if counts["extract"] == 2:
-                    return '{"new_facts": [], "contradictions": [], "new_urls_worth_visiting": []}'
-                return '{"new_facts": [{"text": "Costs $2M per treatment", "citations": [2]}], "contradictions": [], "new_urls_worth_visiting": []}'
+                return '{"new_facts": [], "contradictions": [], "new_urls_worth_visiting": []}'
             if "JUDGE" in user:
                 counts["reflect"] += 1
                 if counts["reflect"] == 1:
                     return '{"sufficient": false, "confidence": 0.5, "missing": ["pricing"], "reason": "need pricing"}'
                 return '{"sufficient": true, "confidence": 0.9, "missing": [], "reason": "covered"}'
             # report
-            return '{"title": "CRISPR Report", "summary": "Two facts.", "report_markdown": "# CRISPR\\nTrial X succeeded [1]. Costs $2M [2].", "open_gaps": ["long-term safety"]}'
+            return '{"title": "CRISPR Report", "summary": "One fact.", "report_markdown": "# CRISPR\\nTrial X succeeded [1]. Costs $2M [2].", "open_gaps": ["long-term safety"]}'
 
         agent = FakeLLMAgent(responder)
         swept = []
@@ -681,13 +732,16 @@ class TestPromptPhases(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["rounds_used"], 2)
         self.assertIn("sufficient", result["stop_reason"])
-        self.assertEqual(len(c.state.facts), 2)
+        self.assertEqual(len(c.state.facts), 1)
         # Round-1 reflector's missing question seeded state; round-2's
         # sufficient verdict did not overwrite it (merge only on insufficient).
         self.assertEqual(c.state.open_questions, ["pricing"])
         self.assertIn("[1]", result["report"]["report_markdown"])
-        # 2 URLs in round 1 + the round-2 pricing URL = 3 indexed sources.
-        self.assertEqual(len(result["report"]["sources"]), 3)
+        # D1.3: the writer cited [2] (a URL no fact referenced) — stripped.
+        self.assertNotIn("[2]", result["report"]["report_markdown"])
+        # D1.3: sources are cited-only (the other two URLs were discovered
+        # but no extracted fact referenced them).
+        self.assertEqual(result["report"]["sources"], ["https://src.test/crispr-trials-2025"])
         # The planner followed the reflector's gap into round 2. Sweeps are
         # per query: 2 queries in round 1 + 1 in round 2 = 3.
         self.assertEqual(len(swept), 3)
@@ -847,14 +901,15 @@ class TestPersistenceAndResume(unittest.IsolatedAsyncioTestCase):
 
 class TestLLMBudgetAbort(unittest.IsolatedAsyncioTestCase):
     async def test_midround_llm_exhaustion_stops_sweeping(self):
-        # max_llm_calls=2: round-0 plan (1) + round-1 extract (2) exhaust the
-        # budget; the second query in the round must NOT be swept.
+        # D1.1: sweeps + extraction are batched per ROUND now, so budget
+        # exhaustion fires between rounds (plan=1 + one batched extract=2).
+        # Round 1 completes all its sweeps; round 2's sweeps never run.
         swept = []
 
         class FakeAgent2(FakeAgent):
             async def run_sweep(self, topic, scrape_top=2):
                 swept.append(topic)
-                return "payload", {"wikipedia": "ok"}, [f"https://src.test/{topic}"]
+                return "payload", {"wikipedia": "ok"}, [f"https://src.test/{topic}"], []
 
         agent = FakeAgent2(lambda q: [f"https://src.test/{q}"])
         calls = {"n": 0}
@@ -876,8 +931,11 @@ class TestLLMBudgetAbort(unittest.IsolatedAsyncioTestCase):
 
         c._scrape = fake_scrape
         result = await c.run()
-        # Plan (1) + first extract (2) = budget gone; queries b and c never swept.
-        self.assertEqual(swept, ["a"])
+        # Plan (1) + the round's batched extract (2) = budget gone; round 2
+        # never sweeps. (Old per-query extraction burned the budget after the
+        # FIRST query's sweep — the round now spends it as one batch.)
+        self.assertEqual(swept, ["a", "b", "c"])
+        self.assertEqual(c.state.round, 1)
         self.assertIn("max_llm_calls", result["stop_reason"])
         self.assertIsNotNone(result["report"])  # still reported
 
@@ -931,6 +989,283 @@ class TestFactCondensing(unittest.IsolatedAsyncioTestCase):
         c.state.facts = [ResearchFact(text=f"unique fact {i}", round=1) for i in range(41)]
         out = await c._write_report()
         self.assertEqual(out["title"], "T")  # fell through to truncated summary
+
+
+# --- D1/D2/D3 (2026-11-25): selection scoring, rescue, seeds, batching --------
+
+
+class HitAgent:
+    """Fake agent returning structured hits per query (4-tuple run_sweep)."""
+
+    model_name = "fake-model"
+
+    def __init__(self, hits_for_query):
+        self.hits_for_query = hits_for_query
+        self.swept: list[str] = []
+
+    async def run_sweep(self, topic, scrape_top=2):
+        self.swept.append(topic)
+        hits = list(self.hits_for_query(topic))
+        urls = [h["url"] for h in hits]
+        return "payload", {"wikipedia": "ok", "tavily": "ok"}, urls, hits
+
+    async def _get_aiohttp_session(self):
+        return None
+
+
+class _FactCounter:
+    """Unique-fact extractor closure (repeat facts would count as factless)."""
+
+    def __init__(self, script=None):
+        self.n = 0
+        self.pages_seen: list[list[tuple[str, str]]] = []
+        self.script = script or {}
+
+    def __call__(self, pages):
+        self.pages_seen.append(list(pages))
+        self.n += 1
+        if callable(self.script):
+            return self.script(self.n, pages)
+        return self.script.get(self.n, {"new_facts": [{"text": f"fact {self.n}", "citations": []}]})
+
+
+class _FailSomeScrapes(ScriptedController):
+    """ScriptedController whose scrape fails a configured URL set."""
+
+    def __init__(self, agent, topic, *, fail_urls=(), **kw):
+        super().__init__(
+            agent, topic,
+            queries=kw.get("queries", lambda r: [f"q{r + 1}"]),
+            extracts=kw.get("extracts"),
+            reflections=kw.get("reflections", NEVER_SUFFICIENT),
+            report=kw.get("report", lambda: {}),
+            config=kw.get("config"),
+        )
+        self.fail_urls = set(fail_urls)
+
+    async def _scrape(self, urls):
+        self.scraped_batches.append(list(urls))
+        return [(u, f"BODY {u}") for u in urls if u not in self.fail_urls]
+
+
+def _hit(url, snippet="", title="", engine="tavily", published=""):
+    return {"title": title or f"T of {url}", "url": url, "snippet": snippet, "published": published, "engine": engine}
+
+
+class TestD1ScrapeSelection(unittest.IsolatedAsyncioTestCase):
+    async def test_consensus_beats_tail_rank(self):
+        # D1.1: u1/u2 are found by BOTH queries (consensus 2) and rank #0/#1;
+        # u3/u4 only by one query each. Old reversed()-slice order scraped
+        # the TAIL (u4, u3) — skipping the engines' top hits.
+        hits = {
+            "alpha query": [_hit("https://s.test/1"), _hit("https://s.test/2"), _hit("https://s.test/3")],
+            "other query": [_hit("https://s.test/2"), _hit("https://s.test/1"), _hit("https://s.test/4")],
+        }
+        extracts = _FactCounter()
+        c = _FailSomeScrapes(
+            HitAgent(lambda q: hits[q]), "sel topic",
+            queries=lambda r: ["alpha query", "other query"],
+            extracts=extracts,
+            config={**deep_config(), "scrapes_per_round": 2, "max_rounds": 1},
+        )
+        await c.run()
+        self.assertEqual(c.scraped_batches[0], ["https://s.test/1", "https://s.test/2"])
+
+    async def test_scrapes_per_round_is_per_round(self):
+        # 3 candidates, cap 2 → exactly 2 scrapes for the WHOLE round
+        # (the old per-query cap would have fired twice = 4).
+        hits = {q: [_hit("https://p.test/1"), _hit("https://p.test/2"), _hit("https://p.test/3")] for q in ("q one", "q two")}
+        extracts = _FactCounter()
+        c = _FailSomeScrapes(
+            HitAgent(lambda q: hits[q]), "cap topic",
+            queries=lambda r: ["q one", "q two"],
+            extracts=extracts,
+            config={**deep_config(), "scrapes_per_round": 2, "max_rounds": 1},
+        )
+        await c.run()
+        self.assertEqual(len(c.scraped_batches[0]), 2)
+
+    async def test_wikipedia_summary_contributed_without_scrape(self):
+        wiki_hit = _hit("https://en.wikipedia.org/wiki/Test", snippet="x" * 120, engine="wikipedia", title="Test")
+        hits = {"q one": [wiki_hit]}
+        extracts = _FactCounter()
+        c = _FailSomeScrapes(
+            HitAgent(lambda q: hits[q]), "wiki topic",
+            queries=lambda r: ["q one"], extracts=extracts,
+            config={**deep_config(), "max_rounds": 1},
+        )
+        await c.run()
+        # Not scraped...
+        self.assertEqual(c.scraped_batches, [])
+        # ...but its API summary reached extraction as a marked page.
+        self.assertEqual(len(extracts.pages_seen[0]), 1)
+        url, body = extracts.pages_seen[0][0]
+        self.assertEqual(url, "https://en.wikipedia.org/wiki/Test")
+        self.assertIn("WIKIPEDIA API SUMMARY", body)
+
+    async def test_snippet_rescue_for_failed_scrape(self):
+        long_snippet = "The trial randomized 412 patients and reported an en bloc rate of 92 percent. " * 2
+        hits = {"q one": [_hit("https://nejm.test/rct", snippet=long_snippet, title="NEJM RCT"), _hit("https://ok.test/1")]}
+        extracts = _FactCounter()
+        c = _FailSomeScrapes(
+            HitAgent(lambda q: hits[q]), "rescue topic",
+            queries=lambda r: ["q one"], extracts=extracts,
+            fail_urls={"https://nejm.test/rct"},
+            config={**deep_config(), "max_rounds": 1},
+        )
+        await c.run()
+        rescued = [(u, b) for pages in extracts.pages_seen for u, b in pages if u == "https://nejm.test/rct"]
+        self.assertEqual(len(rescued), 1)
+        self.assertIn("SEARCH ENGINE INDEXED EXCERPT", rescued[0][1])
+        self.assertIn("en bloc rate of 92", rescued[0][1])
+
+    async def test_extractor_batches_split_at_six(self):
+        hits = {"q one": [_hit(f"https://b.test/{i}") for i in range(7)]}
+        extracts = _FactCounter()
+        c = _FailSomeScrapes(
+            HitAgent(lambda q: hits[q]), "batch topic",
+            queries=lambda r: ["q one"], extracts=extracts,
+            config={**deep_config(), "max_rounds": 1},
+        )
+        await c.run()
+        self.assertEqual(len(extracts.pages_seen), 2)  # 7 pages → batches of 6 + 1
+        self.assertEqual([len(b) for b in extracts.pages_seen], [6, 1])
+
+
+class TestD1CitationIntegrity(unittest.IsolatedAsyncioTestCase):
+    async def test_inline_markers_parsed_and_stripped(self):
+        c = make_controller(
+            queries=lambda r: ["q"],
+            extracts=lambda p: {"new_facts": [
+                {"text": "Benchmarks improved in 2026 [2]", "citations": [1]},
+            ]},
+            reflections=lambda r: {"sufficient": True},
+            report=lambda: {},
+            urls_for_query=lambda q: ["https://s.test/1", "https://s.test/2"],
+        )
+        await c.run()
+        f = c.state.facts[0]
+        self.assertEqual(f.text, "Benchmarks improved in 2026")  # marker stripped
+        self.assertEqual(f.citations, [1, 2])  # array + inline union
+
+    async def test_batch_scoped_citations_enforced(self):
+        # A fact citing an index OUTSIDE its extraction batch is stripped
+        # even though the index exists globally (it may never have been read).
+        c = make_controller(
+            queries=lambda r: ["q"],
+            extracts=lambda p: {"new_facts": [{"text": "claims something [9]", "citations": []}]},
+            reflections=lambda r: {"sufficient": True},
+            report=lambda: {},
+            urls_for_query=lambda q: ["https://s.test/1"],
+        )
+        c.state.url_index = [f"https://s.test/{i}" for i in range(1, 10)]  # [9] exists globally
+        await c.run()
+        self.assertEqual(c.state.facts[0].citations, [])
+
+    async def test_corroborations_field_bumps_and_unions(self):
+        extracts_by_round = {
+            0: {"new_facts": [{"text": "Model X scored 90 on AIME", "citations": [1]}]},
+            1: {"corroborations": [{"known_fact": "Model X scored 90 on AIME", "citations": [2]}]},
+        }
+        c = make_controller(
+            queries=lambda r: [f"q{r + 1}"],
+            extracts=lambda p: extracts_by_round[c.state.round - 1],
+            reflections=NEVER_SUFFICIENT,
+            report=lambda: {},
+            config={**deep_config(), "max_rounds": 2},
+            urls_for_query=lambda q: [f"https://s.test/{q.replace(' ', '-')}"],
+        )
+        await c.run()
+        self.assertEqual(len(c.state.facts), 1)
+        self.assertEqual(c.state.facts[0].corroboration, 2)
+        self.assertEqual(c.state.facts[0].citations, [1, 2])
+
+
+class TestD2HostMemoryAndSeeds(unittest.IsolatedAsyncioTestCase):
+    def test_note_scrape_failure_counts_botwalls_only(self):
+        agent = HitAgent(lambda q: [])
+        c = DeepResearchController(agent, "mem topic", config=deep_config(), persist=False)
+        c._note_scrape_failure("https://bad.test/1", "Failed to scrape https://bad.test/1: bot-wall challenge page served instead of content")
+        c._note_scrape_failure("https://bad.test/2", "Failed to scrape https://bad.test/2: 403, message='Forbidden'")
+        c._note_scrape_failure("https://bad.test/3", "Failed to scrape https://bad.test/3: Obscura did not exit within 25s")
+        c._note_scrape_failure("https://bad.test/4", "Failed to scrape https://bad.test/4: no Wayback snapshot available")
+        self.assertEqual(c.state.host_fail_counts, {"bad.test": 2})  # timeout + no-snapshot don't count
+
+    def test_selection_skips_botwalled_hosts(self):
+        agent = HitAgent(lambda q: [])
+        c = DeepResearchController(agent, "skip topic", config=deep_config(), persist=False)
+        c.state.url_index = ["https://bad.test/1", "https://bad.test/2", "https://good.test/1"]
+        c.state.host_fail_counts = {"bad.test": 2}
+        selected = c._select_scrape_pool([[]], {}, limit=10)
+        self.assertEqual(selected, ["https://good.test/1"])
+
+    def test_selection_skips_wikipedia_urls(self):
+        agent = HitAgent(lambda q: [])
+        c = DeepResearchController(agent, "wiki-skip topic", config=deep_config(), persist=False)
+        c.state.url_index = ["https://en.wikipedia.org/wiki/X", "https://s.test/1"]
+        selected = c._select_scrape_pool([[]], {}, limit=10)
+        self.assertEqual(selected, ["https://s.test/1"])
+
+    def test_seed_urls_from_topic(self):
+        from deep_research import _seed_urls_from_topic
+        seeds = _seed_urls_from_topic(
+            "Read https://en.wikipedia.org/wiki/Python_(programming_language) and arxiv 2509.13765, also https://github.com/WeiboAI/VibeThinker."
+        )
+        self.assertEqual(seeds, [
+            "https://en.wikipedia.org/wiki/Python_(programming_language)",
+            "https://github.com/weiboai/vibethinker/",  # URLs in text order...
+            "https://arxiv.org/abs/2509.13765",          # ...then bare arXiv ids
+        ])
+
+    async def test_topic_seeds_registered_and_prioritized(self):
+        # The topic names an explicit URL: it must be registered before round 1
+        # and win selection over engine tail hits.
+        agent = HitAgent(lambda q: [_hit("https://noise.test/1"), _hit("https://noise.test/2")])
+        extracts = _FactCounter()
+        c = _FailSomeScrapes(
+            agent, "research https://target.test/paper for me",
+            queries=lambda r: ["q one"], extracts=extracts,
+            config={**deep_config(), "scrapes_per_round": 1, "max_rounds": 1},
+        )
+        await c.run()
+        self.assertEqual(c.scraped_batches[0], ["https://target.test/paper"])
+        self.assertIn("https://target.test/paper", c.state.seed_urls)
+
+    async def test_hop_urls_flagged_and_prioritized(self):
+        # Round 1: extractor flags a primary-source URL found inside a page.
+        # Round 2: that hop URL wins the next scrape slot over fresh tail hits.
+        script = {
+            1: {"new_facts": [{"text": "fact one", "citations": [1]}],
+                "new_urls_worth_visiting": ["https://primary.test/upstream-pr"]},
+        }
+        extracts = _FactCounter(script=script)
+        round2_hits = [_hit("https://fresh.test/1"), _hit("https://fresh.test/2")]
+        hits = {"q one": [_hit("https://blog.test/1")], "q two": round2_hits}
+        c = _FailSomeScrapes(
+            HitAgent(lambda q: hits.get(q, [])), "hop topic",
+            queries=lambda r: ["q one", "q two"][r - 1:] or ["q two"],
+            extracts=extracts,
+            config={**deep_config(), "scrapes_per_round": 1, "max_rounds": 2},
+        )
+        await c.run()
+        self.assertIn("https://primary.test/upstream-pr", c.state.hop_urls)
+        self.assertEqual(c.scraped_batches[1], ["https://primary.test/upstream-pr"])
+
+
+class TestD3StateSerialization(unittest.IsolatedAsyncioTestCase):
+    async def test_new_fields_round_trip(self):
+        s = ResearchState(topic="t")
+        s.host_fail_counts = {"bad.test": 2}
+        s.seed_urls = {"https://a"}
+        s.hop_urls = {"https://b"}
+        s2 = ResearchState.from_json(s.to_json())
+        self.assertEqual(s2, s)
+
+    async def test_old_snapshot_without_new_fields_loads(self):
+        s = ResearchState.from_json({"topic": "t", "round": 1})
+        self.assertEqual(s.host_fail_counts, {})
+        self.assertEqual(s.seed_urls, set())
+        self.assertEqual(s.hop_urls, set())
 
 
 if __name__ == "__main__":

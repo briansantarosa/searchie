@@ -84,6 +84,32 @@ class TestExtractFirstJson(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result["ok"], 1)
 
+    def test_closing_brace_inside_string_does_not_abort(self):
+        """P1.5 regression (2026-11-25): the old brace-counting extractor
+        dropped to depth 0 on the '}' inside the string value, failed to
+        parse the truncated chunk, and aborted — returning None for valid
+        JSON. raw_decode must parse the full object."""
+        text = (
+            '{"report_markdown": "use dict.get(k) for lookups} like this", '
+            '"consolidated_facts": ["a {b} c"], "ok": 1}'
+        )
+        result = su.extract_first_json(text)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["ok"], 1)
+        self.assertEqual(result["consolidated_facts"], ["a {b} c"])
+
+    def test_escaped_quotes(self):
+        text = '{"body": "escaped \\" quote inside", "ok": 2}'
+        result = su.extract_first_json(text)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["ok"], 2)
+
+    def test_invalid_first_object_skipped_finds_second(self):
+        # First {} is malformed, second is valid — the extractor advances.
+        text = '{not valid json} {"ok": true}'
+        result = su.extract_first_json(text)
+        self.assertEqual(result, {"ok": True})
+
     def test_whitespace_around_json(self):
         text = '   \n\n  {"x": 1}  \n\n   '
         self.assertEqual(su.extract_first_json(text), {"x": 1})

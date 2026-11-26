@@ -233,6 +233,11 @@ ALL_HINTS: dict[str, str] = {**TICKER_HINTS, **CRYPTO_HINTS, **FOREX_HINTS}
 # $TICKER notation: $AAPL, $BTC-USD, $EURUSD=X
 DOLLAR_TICKER = re.compile(r"\$([A-Z][A-Z0-9.\-]{0,9}(?:=[A-Z])?)")
 
+# P1.1 (2026-11-25): explicit pair syntax typed without the $ prefix —
+# BTC-USD, ETH-USD, EURUSD=X. Unambiguous asset references, so they fire
+# unconditionally (no signal words needed), like $TICKER notation.
+EXPLICIT_PAIR = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-USD|[A-Z]{3,6}=X)\b")
+
 # Bare uppercase tokens 1-5 chars (e.g. AAPL, SPY, BRK) but only valid-looking.
 # Allows dashes for tickers like BRK-B, BTC-USD, and =X suffix for forex like EURUSD=X.
 BARE_TICKER = re.compile(r"\b([A-Z][A-Z0-9.\-]{0,9}(?:=[A-Z])?)\b")
@@ -251,17 +256,44 @@ TICKER_STOPLIST: set[str] = {
     "YTD", "ATH", "ATL", "EOD", "AH", "PM", "EDT", "EST", "PST", "PDT", "GMT", "UTC",
 }
 
-# Words that signal this is a financial query.
-# User baseline: "stock", "ticker", "price".
-# We expand to cover common natural patterns: comparisons, time ranges, market jargon.
+# Tickers reachable by typing them directly (hint values). A bare uppercase
+# token that IS a known ticker (AAPL, TSLA, ...) counts as explicit intent
+# like $TICKER notation; random uppercase words still need a signal word.
+_KNOWN_HINT_TICKERS: frozenset[str] = frozenset(
+    v for v in ALL_HINTS.values() if len(v) >= 2
+)
+
+# Finance-intent words. Deliberately tightened (P1.1, 2026-11-25): generic
+# time words (today/year/month) and comparison words (vs/compare) no longer
+# count on their own — they appeared in ordinary research queries ("latest
+# frontier LLMs ... Google ... 2026") and hijacked the sweep with ticker
+# data (live: 704 chars of GOOGL stock bars injected into an AI-news query,
+# finance.yahoo.com planted at critical_links[0]). Full crypto names count
+# as intent themselves: naming bitcoin IS a finance query.
+# Change condition: if a legitimate financial query class is missed, add a
+# specific term — do not reintroduce bare time/comparison words.
 FINANCE_SIGNAL_WORDS = re.compile(
-    r"\b(stock|stocks|ticker|tickers|price|prices|share|shares|trading|traded|"
-    r"quote|quotes|chart|charts|market|markets|portfolio|holding|"
-    r"compare|comparison|versus|vs\.?|"
-    r"today|tomorrow|yesterday|week|month|year|decade|intraday|"
-    r"ytd|year-to-date|daily|weekly|monthly|yearly|annual)\b",
+    r"\b(stock|stocks|ticker|tickers|price|prices|share price|share prices|shares outstanding|"
+    r"quote|quotes|chart|charts|candlestick|market cap|market capitalization|"
+    r"portfolio|holdings|dividend|dividends|earnings|valuation|investing|"
+    r"invest|investment|investor|trading|traded|crypto|cryptocurrency|forex|"
+    r"bullish|bearish|etf|ipo|ytd|year-to-date|intraday|price target|"
+    r"price targets|all-time high|support level|resistance|"
+    r"bitcoin|ethereum|solana|dogecoin|cardano|polkadot|litecoin|ripple|"
+    r"stablecoin|altcoin|s&p|nasdaq|dow jones|ftse)\b",
     re.IGNORECASE,
 )
+
+# Word-boundary hint matchers (P1.1, 2026-11-25). Raw substring matching made
+# short crypto hints match inside ordinary words — "solution"/"method" hit
+# "sol", "metadata" hit "eth", "adapt" hit "ada", "canada" hit "ada" — and
+# those false candidates pass yfinance validation because they ARE real
+# tickers. Longest-first ordering preserves the "AI must not steal AIG"
+# precedence from the original scan.
+_HINT_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\b" + re.escape(hint) + r"\b"), ticker)
+    for hint, ticker in sorted(ALL_HINTS.items(), key=lambda kv: -len(kv[0]))
+]
 
 
 def _validate_with_yfinance(ticker: str) -> bool:
@@ -313,8 +345,16 @@ async def validate_tickers_async(tickers: list[str]) -> list[str]:
 
 
 def detect_tickers(query: str) -> list[str]:
-    """
-    Scan a query for stock/crypto/forex tickers.
+    """Scan a query for stock/crypto/forex tickers.
+
+    Detection tiers (P1.1, 2026-11-25):
+      1. Unconditional explicit syntax: $TICKER notation, explicit pair
+         syntax (BTC-USD, EURUSD=X), and bare uppercase tokens that are
+         known hint tickers (AAPL, TSLA — length >= 2).
+      2. Signal-gated: name hints ("google" -> GOOGL, "bitcoin" -> BTC-USD)
+         matched with word boundaries, and unknown bare uppercase tokens —
+         both require FINANCE_SIGNAL_WORDS intent. Mentioning "Google" in
+         an AI-news query must not fetch GOOGL bars.
 
     Returns a deduplicated, order-preserved list of tickers (NOT validated).
     Validation is done separately in validate_tickers_async() to allow
@@ -324,31 +364,39 @@ def detect_tickers(query: str) -> list[str]:
     """
     candidates: list[str] = []
 
-    # 1) $TICKER notation (highest priority)
+    # 1) Explicit syntax — unconditional.
     for m in DOLLAR_TICKER.finditer(query):
         candidates.append(m.group(1).upper())
+    for m in EXPLICIT_PAIR.finditer(query):
+        tok = m.group(1).upper()
+        if tok not in candidates:
+            candidates.append(tok)
 
-    # 2) Name hints (longest match first to avoid "AI" stealing "AIG")
-    q_lower = query.lower()
-    for hint in sorted(ALL_HINTS.keys(), key=len, reverse=True):
-        if hint in q_lower:
-            ticker = ALL_HINTS[hint]
-            if ticker not in candidates:
+    # 1b) Bare tokens that are themselves known tickers — explicit intent.
+    for m in BARE_TICKER.finditer(query):
+        tok = m.group(1)
+        if tok in _KNOWN_HINT_TICKERS and tok not in candidates:
+            candidates.append(tok)
+
+    # 2) Signal-gated paths.
+    has_signal = bool(FINANCE_SIGNAL_WORDS.search(query))
+    if has_signal:
+        # Name hints — word-boundary match (longest first).
+        q_lower = query.lower()
+        for pattern, ticker in _HINT_PATTERNS:
+            if ticker in candidates:
+                continue
+            if pattern.search(q_lower):
                 candidates.append(ticker)
 
-    # 3) Bare uppercase tokens — only if the query has a finance signal word
-    has_finance_signal = bool(FINANCE_SIGNAL_WORDS.search(query))
-    if has_finance_signal:
+        # Bare uppercase tokens — stoplist-filtered.
         for m in BARE_TICKER.finditer(query):
             tok = m.group(1)
-            if tok in TICKER_STOPLIST:
-                continue
-            # Already a hint or a $-prefixed capture? skip
-            if tok in candidates:
+            if tok in TICKER_STOPLIST or tok in candidates:
                 continue
             candidates.append(tok)
 
-    # 4) Deduplicate while preserving order.
+    # 3) Deduplicate while preserving order.
     seen: set[str] = set()
     unique: list[str] = []
     for cand in candidates:

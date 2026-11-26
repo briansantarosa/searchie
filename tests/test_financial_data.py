@@ -47,10 +47,75 @@ class TestTickerDetection(unittest.TestCase):
             self.assertEqual(fd.ALL_HINTS[key], expected_value, f"wrong ticker for {key!r}")
 
     def test_finance_signal_words(self):
-        # The signal-word regex is the gate for bare-ticker detection
-        for word in ["stock", "ticker", "price", "stocks", "share", "shares", "trading",
-                     "compare", "vs", "chart", "today", "yesterday", "month", "year", "YTD"]:
+        # P1.1 (2026-11-25): the tightened signal set. Generic time words
+        # (today/yesterday/year/month) and comparison words (compare/vs) no
+        # longer count on their own — they fired inside ordinary research
+        # queries and hijacked sweeps with ticker data.
+        for word in ["stock", "ticker", "price", "prices", "chart", "trading",
+                     "quote", "market cap", "earnings", "portfolio", "bitcoin",
+                     "crypto", "forex", "ytd", "intraday", "price target"]:
             self.assertRegex(word, fd.FINANCE_SIGNAL_WORDS, f"signal word missing: {word}")
+        for word in ["today", "yesterday", "tomorrow", "month", "year", "week",
+                     "compare", "comparison", "versus", "vs", "daily", "annually"]:
+            self.assertNotRegex(word, fd.FINANCE_SIGNAL_WORDS,
+                                f"generic word must NOT be a standalone signal: {word}")
+
+    def test_detect_tickers_live_regression_queries(self):
+        """P1.1 live regressions (2026-11-25): non-financial research queries
+        must yield NO tickers."""
+        # Live: "Google" fetched GOOGL bars into an AI-news sweep and planted
+        # finance.yahoo.com at critical_links[0].
+        self.assertEqual(
+            fd.detect_tickers("latest frontier LLMs released in late 2026 from OpenAI Anthropic Google and Qwen"),
+            [],
+        )
+        # Live: "Google" + "Qwen" in an architecture/benchmarks query.
+        self.assertEqual(
+            fd.detect_tickers("open-weight frontier LLMs late 2026 DeepSeek Llama Qwen benchmarks and architectures"),
+            [],
+        )
+        # Substring traps: short crypto hints inside ordinary words.
+        # These pass yfinance validation (real tickers!), so detection is the
+        # only line of defense.
+        for q in ["solution method metadata adapt together canada",
+                  "solar panel efficiency comparison",
+                  "the metaphor of growth in nature",
+                  "LLM tooling devops workflow"]:
+            self.assertEqual(fd.detect_tickers(q), [], q)
+
+    def test_detect_tickers_explicit_syntax_unconditional(self):
+        # $TICKER and explicit pair syntax fire without signal words.
+        self.assertEqual(fd.detect_tickers("$GOOGL news"), ["GOOGL"])
+        self.assertEqual(fd.detect_tickers("BTC-USD chart"), ["BTC-USD"])
+        self.assertEqual(fd.detect_tickers("EURUSD=X forecast"), ["EURUSD=X"])
+
+    def test_detect_tickers_known_bare_tickers_unconditional(self):
+        # Bare tokens that ARE known tickers count as explicit intent —
+        # "compare AAPL and MSFT" must keep working even though "compare"
+        # is no longer a signal word.
+        result = fd.detect_tickers("compare AAPL and MSFT")
+        self.assertIn("AAPL", result)
+        self.assertIn("MSFT", result)
+
+    def test_detect_tickers_hints_gated_on_signal(self):
+        # Name hints now require finance intent.
+        self.assertEqual(fd.detect_tickers("google releases new model"), [])
+        self.assertEqual(fd.detect_tickers("apple pie recipe"), [])
+        self.assertEqual(fd.detect_tickers("meta analysis of studies"), [])
+        # ...and still work with intent present.
+        self.assertEqual(fd.detect_tickers("google stock price"), ["GOOGL"])
+        self.assertEqual(fd.detect_tickers("apple stock split"), ["AAPL"])
+
+    def test_detect_tickers_crypto_names_are_signal(self):
+        # Naming a crypto IS finance intent (P1.1).
+        self.assertEqual(fd.detect_tickers("how is bitcoin doing"), ["BTC-USD"])
+        self.assertEqual(fd.detect_tickers("ethereum staking yields"), ["ETH-USD"])
+
+    def test_detect_tickers_word_boundaries(self):
+        # Word-boundary hint matching (P1.1): hints no longer match inside
+        # longer words, but exact words still match.
+        self.assertEqual(fd.detect_tickers("solar price"), [])
+        self.assertEqual(fd.detect_tickers("sol price"), ["SOL-USD"])
 
     def test_bare_ticker_regex(self):
         # Without a finance signal word, we shouldn't expect bare tickers to be detected

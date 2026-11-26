@@ -12,6 +12,8 @@ import aiohttp
 # directly from the searchie root).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import _bootstrap_env  # noqa: E402,F401  (required LLM env for public-tree runs)
+
 import mega_research_sub_agent as m
 
 
@@ -207,12 +209,14 @@ class TestScrape(unittest.IsolatedAsyncioTestCase):
         self.assertIn("snapshot 2026-06-14 03:21:24 UTC", body)
         self.assertIn("Market rout deepens", body)
 
-    async def test_research_mode_truncates_to_3000(self):
+    async def test_research_mode_excerpts_long_bodies(self):
         long_html = ('<html><body><div id="CONTENT"><article><p>' + "word " * 4000 +
                      "</p></article></div></body></html>")
         session = _Recorder([_redirect_response(REAL_LOCATION), _html_response(long_html)])
         body = await m.ArchiveTodayScraper().scrape(session, "https://example.com/")
-        self.assertLessEqual(len(body), 3000)
+        # D1.2: research excerpts are head + focus-scored windows (~8K);
+        # no focus given, so a plain front slice.
+        self.assertLessEqual(len(body), 8100)
 
     async def test_full_mode_returns_whole_content(self):
         long_html = ('<html><body><div id="CONTENT"><article><p>' + "word " * 4000 +

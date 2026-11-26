@@ -66,6 +66,9 @@ when the reflector judges the topic covered or a budget cap fires
 The response carries `report_markdown` (fully cited), `sources`,
 `rounds_used`, `stop_reason` — plus the classic fields for compatibility.
 
+Per-request budget overrides: add `"max_rounds": N` and/or `"max_urls": N`
+(POST /research or /chat mode=deep) for a quick shallow-deep pass — clamped to
+the server's env ceilings, and non-default overrides get their own cache key.
 State snapshots land in `research_runs/<run_id>.json` after each round.
 Repeat deep queries are answered instantly from the deep result cache.
 Crashed runs resume with `--resume <file>` (CLI) or `{"resume": "<run_id>"}`
@@ -82,7 +85,14 @@ curl -s http://localhost:21000/chat \
 ```
 
 Read `page.content` for the complete extracted Markdown and `mode` to
-distinguish `read` from `research`.
+distinguish `read` from `research`. GitHub/Hugging Face blob pages are
+fetched as raw text and PDFs/arXiv pages are extracted locally with
+`pdftotext` before the browser chain is spent on them. Obscura read-mode dumps the rendered
+HTML and runs the shared main-content cleaner (nav/header/footer/script
+stripped, `<article>`/`<main>` preferred), so the body is article markdown
+rather than chrome-wrapped rendering — `meta.content_cleaned: true` marks
+this. When main-content extraction is too thin relative to the page, the
+scraper chain falls through to the next scraper instead of returning chrome.
 Use `mode: "read"` to require a URL, or `mode: "research"` to research a URL instead.
 Questions containing URLs still use research. Bearer authentication, if configured,
 and per-sender rate limits apply to both modes.
@@ -99,7 +109,7 @@ variables from the read subprocess. URL validation (public addresses, ports 80/4
 no credentials) still applies before launch. This is **not** an OS-level browser
 sandbox, and the hosted Jina fallback does not provide Searchie's network checks.
 
-Defaults: 60s overall read deadline; 2 MiB output cap enforced while streaming;
+Defaults: 90s overall read deadline (the four-scraper fallback chain needs the room); 2 MiB cap on the cleaned output (8 MiB on Obscura's raw HTML intermediate) enforced while streaming;
 full-page subprocesses are killed with their process group on exit, cancellation,
 or oversized output. Oversized pages fail explicitly rather than returning a
 partial page. Set `SEARCHIE_READ_ALLOW_JINA=0` for local-only reads, since the
@@ -114,8 +124,9 @@ keys are configured (`SPN_ACCESS_KEY`/`SPN_SECRET_KEY`; set
 `page.final_url`, `title`, and `http_status` are null: the scraper
 interface does not report redirects or status.
 
-Read cache is separate: 300s TTL, 16 MiB serialized-content budget, per-sender
-keys preserving URL path/query case. Identical concurrent reads share work.
+Read cache is separate: 300s TTL, 16 MiB serialized-content budget, keyed by
+URL alone (agents share cache entries and concurrent identical reads share one
+fetch), preserving URL path/query case. Identical concurrent reads share work.
 At most 32 distinct pending reads, sharing existing scraper concurrency but not
 research admission. Configure with `SEARCHIE_READ_TIMEOUT`,
 `SEARCHIE_READ_MAX_BYTES`, `SEARCHIE_READ_CACHE_TTL`,
@@ -131,7 +142,7 @@ artifacts. Use the API directly when you need the complete large response.
 * One question per request.
 * Use sender names ≤128 chars. Unknown senders are normalized to "unknown".
 * Rate limit is per-sender ~1 rps burst 5. In-flight deduplication means identical concurrent queries share work.
-* Result cache TTL is 3600s. Repeating the same normalized query within an hour returns cached result instantly.
+* Result cache TTL is 3600s. Repeating the same normalized query within an hour returns cached result instantly — from ANY sender (the cache key is the query, not the sender).
 
 ## Environment / config
 

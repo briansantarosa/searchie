@@ -17,9 +17,17 @@ Agents should send a JSON object containing a `sender` (the name of the calling 
 ```json
 {
   "sender": "Agent_Name",
-  "query": "The research topic or specific question to investigate."
+  "query": "The research topic or specific question to investigate.",
+  "max_rounds": 2,
+  "max_urls": 15
 }
 ```
+
+`max_rounds` / `max_urls` are optional deep-mode budget overrides (POST
+/research or /chat mode=deep). They are clamped to the server's
+`SEARCHIE_DEEP_MAX_ROUNDS` / `SEARCHIE_DEEP_MAX_URLS` ceilings — a caller can
+ask for a shallower run, never a deeper one than the operator allows. Non-
+default overrides join the deep result-cache key.
 
 ### Single-URL reading
 
@@ -39,7 +47,7 @@ via the existing Obscura → Jina scraper chain (with JavaScript rendering):
 
 - `page.requested_url`; `page.final_url`, `page.title`, `page.http_status` are null
 - `page.format`: `markdown`
-- `page.content`: full extracted content, not a summary or 3000-character excerpt
+- `page.content`: full extracted content, not a summary or 3000-character excerpt (P4: main-content cleaned when the scraper is `obscura` — nav/header/footer chrome stripped, `meta.content_cleaned: true`); when main-content extraction is too thin the chain falls through to the next scraper rather than returning chrome
 - `page.scraper`: which scraper actually produced the content (e.g. `obscura`)
 - `page.truncated`: false (no Searchie cut, not a completeness guarantee)
 - `page.content_chars`, `page.fetched_at` (Unix timestamp)
@@ -73,11 +81,15 @@ single-shot sweep (blocking; bounded by `SEARCHIE_TIMEOUT`, typically 5–15
 minutes). The response keeps every classic field (populated for backward
 compatibility) and adds:
 
-- `report_markdown` — the full cited report (markdown; `[N]` citations)
+- `report_markdown` — the full cited report (markdown; `[N]` citations
+  referencing the **global** source index; a `## Sources` appendix at the
+  end lists the cited sources with their global numbers; invented markers
+  are stripped programmatically)
 - `report_title`, `summary` — title and 2–4 sentence executive summary
 - `open_gaps` — questions the research could not answer
-- `sources` — every source URL; index i is citation `[i+1]` (built
-  programmatically, never by the LLM)
+- `sources` — the CITED source URLs only (D1.3: sources no extracted fact
+  referenced are not surfaced); numbers in the report's `## Sources`
+  appendix are global indices and may be non-contiguous
 - `rounds_used`, `stop_reason` — loop telemetry
 - `meta.deep: true`, `meta.progress` — run snapshot
 

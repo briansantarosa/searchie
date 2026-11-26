@@ -15,10 +15,12 @@ import shutil
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # Make the parent searchie dir importable
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import _bootstrap_env  # noqa: E402,F401  (required LLM env for public-tree runs)
 
 # Import the server module. It pulls in financial_data and searchie_utils
 # transitively; both are pure-Python and side-effect-free at import time.
@@ -280,14 +282,15 @@ class TestQueryCache(unittest.TestCase):
         self.assertEqual(server._normalize_query_for_cache("hello   world"), "hello world")
         self.assertEqual(server._normalize_query_for_cache("  HELLO\nWORLD  "), "hello world")
 
-    def test_cache_key_includes_sender_and_query(self):
-        k1 = server._make_cache_key("alice", "AAPL")
-        k2 = server._make_cache_key("alice", "AAPL")
-        k3 = server._make_cache_key("alice", "aapl")  # case-insensitive match
-        k4 = server._make_cache_key("bob", "AAPL")
+    def test_cache_key_is_query_based_cross_sender(self):
+        """P2.2 (2026-11-25): the cache/dedup key is the normalized query —
+        web facts don't depend on who asked, so different senders share
+        cache entries and in-flight work."""
+        k1 = server._make_cache_key("AAPL")
+        k2 = server._make_cache_key("aapl")  # case-insensitive match
         self.assertEqual(k1, k2)
-        self.assertEqual(k1, k3, "cache key should be case-insensitive")
-        self.assertNotEqual(k1, k4, "different senders should have different keys")
+        self.assertEqual(k1, "aapl")
+        self.assertNotEqual(server._make_cache_key("AAPL"), server._make_cache_key("MSFT"))
 
     def test_cache_ttl_expiration(self):
         # Insert with a very short TTL by mocking the constant
@@ -321,10 +324,10 @@ class TestQueryCache(unittest.TestCase):
     def test_cache_hit_via_chat_endpoint(self):
         """End-to-end: pre-populate the cache, hit /chat, verify cache hit."""
         from fastapi.testclient import TestClient
-        # Pre-populate
+        # Pre-populate (P2.2: key is the normalized query, no sender prefix)
         self._run(server._cache_clear())
         self._run(server._cache_put(
-            "test-sender|test query",
+            "test query",
             {
                 "consolidated_facts": ["a cached fact"],
                 "contradictions_or_anomalies": [],
@@ -332,7 +335,7 @@ class TestQueryCache(unittest.TestCase):
             },
         ))
         # Verify the cache actually has it
-        cached = self._run(server._cache_get("test-sender|test query"))
+        cached = self._run(server._cache_get("test query"))
         self.assertIsNotNone(cached, "Cache should have the entry")
 
         with TestClient(server.app) as client:
@@ -387,6 +390,8 @@ class TestDeepResearchMode(unittest.TestCase):
 
     def setUp(self):
         server._rate_limiter._buckets.clear()  # fresh burst budget per test
+        server._deep_semaphore = None  # P2.1: fresh deep lane per test/loop
+        server._active_stages.clear()
 
     DEEP_RESULT = {
         "topic": "deep question",
@@ -503,7 +508,7 @@ class TestDeepResearchMode(unittest.TestCase):
         async def _setup():
             await server._cache_clear()
             await server._cache_put(
-                "deep-test-sender|deep question",
+                "deep question",  # P2.2: research key is the query alone
                 {"consolidated_facts": ["stale research fact"]},
             )
         import asyncio
@@ -534,6 +539,8 @@ class TestDeepResearchJobs(unittest.TestCase):
         server._deep_jobs.clear()
         server._last_deep_jobs_cleanup = 0.0
         server._rate_limiter._buckets.clear()  # fresh burst budget per test
+        server._deep_semaphore = None  # P2.1: fresh deep lane per test/loop
+        server._active_stages.clear()
 
     def tearDown(self):
         server._deep_jobs.clear()
@@ -722,8 +729,8 @@ class TestDeepResearchJobs(unittest.TestCase):
             self.assertEqual(status["status"], "done")
             self.assertEqual(instantiations["n"], 1)
 
-            # Result landed in the deep result cache.
-            cached = asyncio.run(server._cache_get("deep-test-sender|cache me|deep"))
+            # Result landed in the deep result cache (P2.2: query-keyed).
+            cached = asyncio.run(server._cache_get("cache me|deep"))
             self.assertIsNotNone(cached, "deep result should be cached")
 
             # Repeat POST: instantly done, controller NOT instantiated again.
@@ -979,7 +986,7 @@ class TestResearchAdmissionControl(unittest.TestCase):
             # Pre-populate cache
             asyncio.run(server._cache_clear())
             asyncio.run(server._cache_put(
-                "test-sender|cached query",
+                "cached query",  # P2.2: query-only key
                 {
                     "consolidated_facts": ["cached fact"],
                     "contradictions_or_anomalies": [],
@@ -1134,18 +1141,13 @@ class TestInflightTaskDeduplication(unittest.TestCase):
         asyncio.run(run())
 
     def test_dedup_key_uses_cache_key_format(self):
-        """The in-flight task key matches the cache key format."""
-        # The key should be sender|normalized_query
-        key = server._make_cache_key("alice", "AAPL")
-        self.assertEqual(key, "alice|aapl")
-
-        # Different senders should have different keys
-        key2 = server._make_cache_key("bob", "AAPL")
-        self.assertNotEqual(key, key2)
-
-        # Same sender and query should have the same key
-        key3 = server._make_cache_key("alice", "AAPL")
-        self.assertEqual(key, key3)
+        """The in-flight task key matches the cache key format (P2.2:
+        query-only, shared across senders)."""
+        key = server._make_cache_key("AAPL")
+        self.assertEqual(key, "aapl")
+        # Same query from a different sender shares the key.
+        self.assertEqual(server._make_cache_key("aapl"), key)
+        self.assertNotEqual(key, server._make_cache_key("MSFT"))
 
     def test_inflight_task_with_exception(self):
         """When a shared task raises an exception, it propagates to all callers."""
@@ -1685,13 +1687,14 @@ class TestCancellationAndTimeout(unittest.TestCase):
 
     def test_cancellation_propagates_to_subprocesses(self):
         """Obscura subprocesses are killed on timeout/cancellation."""
-        # This is verified by the existing ObscuraScraper code which uses
-        # asyncio.wait_for with proc.kill() on timeout.
-        # We verify the code exists
+        # P2.3 (2026-11-25): cleanup is the process-group stopper in the
+        # finally block — it kills the whole browser group, not just the
+        # parent, in BOTH read and research modes.
         import inspect
         from mega_research_sub_agent import ObscuraScraper
         source = inspect.getsource(ObscuraScraper.scrape)
-        self.assertIn("proc.kill()", source)
+        self.assertIn("stop_process_group(proc)", source)
+        self.assertIn("start_new_session=True", source)
         self.assertIn("asyncio.wait_for", source)
 
 
@@ -1890,11 +1893,29 @@ class TestHealthEndpoints(unittest.TestCase):
 
     def test_health_probe_rate_limited(self):
         """/health/probe is rate-limited."""
-        # Make multiple rapid requests
-        statuses = []
-        for _ in range(10):
-            r = self.client.get("/health/probe")
-            statuses.append(r.status_code)
+        # P4 hardening of a documented flake (documented since F5): this test
+        # used to make REAL LLM + yfinance calls (probe default endpoints);
+        # under suite load a slow desktop endpoint ballooned the suite to
+        # minutes. Point the probe's LLM check at a connection-refused port
+        # and stub yfinance — the test cares about the limiter (429s), which
+        # fires before any probe work, not about probe success.
+        fake_hist = MagicMock()
+        type(fake_hist).__len__ = lambda self: 5
+        # Limiter-deterministic: capacity 1 + ~no refill means exactly the
+        # first request passes and the rest 429 — independent of how long
+        # each failing probe takes (openai's internal retry backoff makes
+        # that >1s, which kept refilling the real 1 rps limiter).
+        test_limiter = server.TokenBucketRateLimiter(rate=0.0001, capacity=1)
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "http://127.0.0.1:1/v1"}), \
+             patch("yfinance.Ticker") as fake_ticker, \
+             patch.object(server, "_probe_client", None), \
+             patch.object(server, "_health_probe_limiter", test_limiter):
+            fake_ticker.return_value.history.return_value = fake_hist
+            # Make multiple rapid requests
+            statuses = []
+            for _ in range(10):
+                r = self.client.get("/health/probe")
+                statuses.append(r.status_code)
         # Some should be rate-limited (429)
         self.assertIn(429, statuses, "At least one probe should be rate-limited")
 
@@ -2156,13 +2177,13 @@ class TestEndpointConcurrency(unittest.TestCase):
 
     def test_two_requests_different_queries(self):
         """Two different queries should both be processed."""
-        # Pre-populate cache for both queries
+        # Pre-populate cache for both queries (P2.2: query-only keys)
         asyncio.run(server._cache_put(
-            "test-sender|query one",
+            "query one",
             {"consolidated_facts": ["fact 1"], "contradictions_or_anomalies": [], "critical_links": []},
         ))
         asyncio.run(server._cache_put(
-            "test-sender|query two",
+            "query two",
             {"consolidated_facts": ["fact 2"], "contradictions_or_anomalies": [], "critical_links": []},
         ))
         r1 = self.client.post("/chat", json={"sender": "test-sender", "query": "query one"})
@@ -2174,9 +2195,9 @@ class TestEndpointConcurrency(unittest.TestCase):
 
     def test_no_event_loop_blocking(self):
         """The event loop should remain responsive during requests."""
-        # Pre-populate cache so the request is fast
+        # Pre-populate cache so the request is fast (P2.2: query-only key)
         asyncio.run(server._cache_put(
-            "test-sender|blocking test",
+            "blocking test",
             {"consolidated_facts": ["fact"], "contradictions_or_anomalies": [], "critical_links": []},
         ))
         import time
@@ -2323,6 +2344,16 @@ class TestRemainingIssueFixes(unittest.TestCase):
             def __init__(self):
                 self.returncode = None
 
+            # D1.2: the research path reads stdout via bounded_process_output
+            # (like the read path). A stream whose read raises TimeoutError
+            # immediately simulates the hang without waiting 25s.
+            class _TimeoutStream:
+                async def read(self, size=-1):
+                    raise asyncio.TimeoutError()
+
+            stdout = _TimeoutStream()
+            stderr = _TimeoutStream()
+
             async def communicate(self):
                 raise asyncio.TimeoutError()
 
@@ -2357,13 +2388,13 @@ class TestRemainingIssueFixes(unittest.TestCase):
         class Failing:
             name = "failing"
 
-            async def scrape(self, session, url):
+            async def scrape(self, session, url, focus=None):
                 return f"Failed to scrape {url}: nope"
 
         class Succeeding:
             name = "succeeding"
 
-            async def scrape(self, session, url):
+            async def scrape(self, session, url, focus=None):
                 return "real content"
 
         async def run():
@@ -2380,7 +2411,7 @@ class TestRemainingIssueFixes(unittest.TestCase):
         class Failing:
             name = "failing"
 
-            async def scrape(self, session, url):
+            async def scrape(self, session, url, focus=None):
                 return f"Failed to scrape {url}: reason"
 
         async def run():
@@ -2399,13 +2430,13 @@ class TestRemainingIssueFixes(unittest.TestCase):
         class Empty:
             name = "empty"
 
-            async def scrape(self, session, url):
+            async def scrape(self, session, url, focus=None):
                 return ""
 
         class Good:
             name = "good"
 
-            async def scrape(self, session, url):
+            async def scrape(self, session, url, focus=None):
                 return "content"
 
         async def run():
@@ -2429,7 +2460,7 @@ class TestRemainingIssueFixes(unittest.TestCase):
         import mega_research_sub_agent
 
         class StubAgent:
-            async def run_sweep(self, topic):
+            async def run_sweep(self, topic, scrape_top=2):
                 return None
 
             async def compress_with_model(self, *a, **k):
@@ -2502,6 +2533,222 @@ class TestChatDedupT0Regression(unittest.TestCase):
                             self.assertEqual(body1['consolidated_facts'], body2['consolidated_facts'])
 
         asyncio.run(run_test())
+
+
+# --- 2026-11-25 upgrade pass (P2.1, P2.2, P2.4, P3.2) -------------------------
+
+
+class TestDeepSemaphore(unittest.TestCase):
+    """P2.1: deep runs have a dedicated admission lane (default 1 slot) with
+    their own queue timeout — two concurrent deep jobs must not starve
+    interactive /chat sweeps."""
+
+    def setUp(self):
+        server._deep_semaphore = None
+        self._orig_conc = server.SEARCHIE_DEEP_CONCURRENCY
+        self._orig_timeout = server.SEARCHIE_DEEP_QUEUE_TIMEOUT
+
+    def tearDown(self):
+        server._deep_semaphore = None
+        server.SEARCHIE_DEEP_CONCURRENCY = self._orig_conc
+        server.SEARCHIE_DEEP_QUEUE_TIMEOUT = self._orig_timeout
+
+    def test_defaults(self):
+        self.assertEqual(server.SEARCHIE_DEEP_CONCURRENCY, 1)
+        self.assertEqual(server.SEARCHIE_DEEP_QUEUE_TIMEOUT, 900)
+
+    def test_semaphore_created_with_value(self):
+        server.SEARCHIE_DEEP_CONCURRENCY = 1
+        server._deep_semaphore = None
+        sem = server.get_deep_semaphore()
+        self.assertIsInstance(sem, asyncio.Semaphore)
+
+    def test_disabled_when_zero(self):
+        server.SEARCHIE_DEEP_CONCURRENCY = 0
+        server._deep_semaphore = None
+        self.assertIsNone(server.get_deep_semaphore())
+        self.assertTrue(asyncio.run(server._acquire_deep_slot()))
+
+    def test_acquire_times_out_when_busy(self):
+        server.SEARCHIE_DEEP_CONCURRENCY = 1
+        server.SEARCHIE_DEEP_QUEUE_TIMEOUT = 1
+        server._deep_semaphore = None
+        acquired = asyncio.run(server._acquire_deep_slot())
+        self.assertTrue(acquired)
+
+        async def second():
+            return await server._acquire_deep_slot()
+        self.assertFalse(asyncio.run(second()))
+
+    def test_release_increments(self):
+        server.SEARCHIE_DEEP_CONCURRENCY = 1
+        server._deep_semaphore = None
+        asyncio.run(server._acquire_deep_slot())
+        server._release_deep_slot()
+        self.assertEqual(server.get_deep_semaphore()._value, 1)
+
+    def test_deep_slot_independent_of_research_slot(self):
+        """Holding the deep slot must NOT block a /chat research slot (the
+        whole point of P2.1)."""
+        server.SEARCHIE_DEEP_CONCURRENCY = 1
+        server._deep_semaphore = None
+        server._research_semaphore = None
+        asyncio.run(server._acquire_deep_slot())
+        self.assertTrue(asyncio.run(server._acquire_research_slot()))
+        server._release_research_slot()
+        server._release_deep_slot()
+
+
+class TestDeepRequestKnobs(unittest.TestCase):
+    """P3.2: per-request deep budget overrides, clamped to env ceilings."""
+
+    def setUp(self):
+        pass
+
+    def test_chat_request_fields_parse(self):
+        req = server.ChatRequest(sender="s", query="q", mode="deep",
+                                 max_rounds=2, max_urls=10)
+        self.assertEqual(req.max_rounds, 2)
+        self.assertEqual(req.max_urls, 10)
+        # Optional: absent by default
+        req2 = server.ChatRequest(sender="s", query="q")
+        self.assertIsNone(req2.max_rounds)
+        self.assertIsNone(req2.max_urls)
+
+    def test_chat_request_rejects_nonsense(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            server.ChatRequest(sender="s", query="q", mode="deep", max_rounds=0)
+        with self.assertRaises(ValidationError):
+            server.ChatRequest(sender="s", query="q", mode="deep", max_urls=-3)
+
+    def test_deep_config_for_clamps_to_env_ceiling(self):
+        req = server.ChatRequest(sender="s", query="q", mode="deep",
+                                 max_rounds=99, max_urls=9999)
+        with patch.dict(os.environ, {"SEARCHIE_DEEP_MAX_ROUNDS": "5", "SEARCHIE_DEEP_MAX_URLS": "30"}):
+            cfg = server._deep_config_for(req)
+            self.assertEqual(cfg["max_rounds"], 5, "override clamped to env ceiling")
+            self.assertEqual(cfg["max_urls"], 30)
+        with patch.dict(os.environ, {"SEARCHIE_DEEP_MAX_ROUNDS": "5", "SEARCHIE_DEEP_MAX_URLS": "30"}):
+            req2 = server.ChatRequest(sender="s", query="q", mode="deep", max_rounds=2, max_urls=10)
+            cfg2 = server._deep_config_for(req2)
+            self.assertEqual(cfg2["max_rounds"], 2, "override below ceiling honored")
+            self.assertEqual(cfg2["max_urls"], 10)
+
+    def test_deep_cache_key_variants(self):
+        base = server._deep_cache_key("same query")
+        self.assertEqual(base, "same query|deep")
+        r2 = server._deep_cache_key("same query", max_rounds=2)
+        self.assertNotEqual(base, r2)
+        self.assertEqual(r2, "same query|deep|r2u")
+        both = server._deep_cache_key("same query", max_rounds=2, max_urls=30)
+        self.assertEqual(both, "same query|deep|r2u30")
+        # Full-depth (no overrides) never collides with an override key.
+        self.assertNotEqual(base, both)
+
+    def test_deep_mode_via_chat_endpoint_honors_knobs(self):
+        """End-to-end: the controller receives the clamped per-request config."""
+        from fastapi.testclient import TestClient
+
+        captured = {}
+
+        class FakeController:
+            def __init__(self, agent, topic, config=None, run_id=None):
+                captured["config"] = config
+                self.progress_callback = None
+
+            async def run(self):
+                return dict(self.TEMPLATE)
+
+        FakeController.TEMPLATE = TestDeepResearchMode.DEEP_RESULT
+
+        with TestClient(server.app) as client, patch.object(
+            server, "DeepResearchController", FakeController
+        ), patch.dict(os.environ, {"SEARCHIE_DEEP_MAX_ROUNDS": "5"}):
+            r = client.post("/chat", json={
+                "sender": "knob-test", "query": "knobbed question", "mode": "deep",
+                "max_rounds": 2,
+            })
+            self.assertEqual(r.status_code, 200, r.text[:300])
+            self.assertEqual(captured["config"]["max_rounds"], 2)
+
+
+class TestCrossSenderCache(unittest.TestCase):
+    """P2.2: a cache entry created by one sender serves another sender."""
+
+    def test_cache_hit_across_senders(self):
+        from fastapi.testclient import TestClient
+        asyncio.run(server._cache_clear())
+        try:
+            asyncio.run(server._cache_put(
+                "shared query",
+                {"consolidated_facts": ["shared fact"], "contradictions_or_anomalies": [],
+                 "critical_links": []},
+            ))
+            with TestClient(server.app) as client:
+                r = client.post("/chat", json={"sender": "sender-a", "query": "shared query"})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["consolidated_facts"], ["shared fact"])
+                self.assertTrue(r.json()["meta"]["cached"])
+                # Different sender, same query — still a cache hit.
+                r2 = client.post("/chat", json={"sender": "sender-b", "query": "shared query"})
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2.json()["consolidated_facts"], ["shared fact"])
+                self.assertTrue(r2.json()["meta"]["cached"])
+        finally:
+            asyncio.run(server._cache_clear())
+
+
+class TestStageTelemetry(unittest.TestCase):
+    """P2.4: /health/queue exposes the current workflow stage without
+    exposing prompts."""
+
+    def setUp(self):
+        server._active_stages.clear()
+
+    def tearDown(self):
+        server._active_stages.clear()
+
+    def test_stage_hook_updates_active_entry(self):
+        server._stage_key_ctx.set("testkey")
+        server._active_stages["testkey"] = {
+            "sender": "test-sender", "stage": "admitted",
+            "since": time.time() - 10, "stage_since": time.time() - 5,
+        }
+        server._stage_hook("sweep:engines")
+        entry = server._active_stages["testkey"]
+        self.assertEqual(entry["stage"], "sweep:engines")
+        self.assertGreater(entry["stage_since"], entry["since"] - 0.001)
+
+    def test_stage_hook_ignores_unknown_key(self):
+        server._stage_key_ctx.set("nonexistent")
+        server._stage_hook("sweep:engines")  # must not raise / not create
+        self.assertNotIn("nonexistent", server._active_stages)
+
+    def test_stage_hook_noop_without_ctx(self):
+        server._stage_key_ctx.set(None)
+        server._stage_hook("compress")  # must not raise
+
+    def test_stage_key_hides_query(self):
+        key = server._stage_key_for("secret query about private things")
+        self.assertNotIn("secret", key)
+        self.assertLessEqual(len(key), 10)
+
+    def test_health_queue_exposes_stages(self):
+        from fastapi.testclient import TestClient
+        server._active_stages["abc"] = {
+            "sender": "test-sender", "stage": "sweep:scrape",
+            "since": time.time() - 20, "stage_since": time.time() - 3,
+        }
+        with TestClient(server.app) as client:
+            body = client.get("/health/queue").json()
+        stages = [s for s in body.get("active_stages", []) if s["id"] == "abc"]
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(stages[0]["stage"], "sweep:scrape")
+        self.assertGreater(stages[0]["elapsed_seconds"], 0)
+        self.assertIn("active_deep_jobs", body)
+        self.assertIn("active_reads", body)
+        self.assertIn("deep_concurrency", body)
 
 
 if __name__ == "__main__":

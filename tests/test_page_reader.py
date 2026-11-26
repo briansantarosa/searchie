@@ -15,6 +15,8 @@ import httpx
 import sys as _sys
 _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import _bootstrap_env  # noqa: E402,F401  (required LLM env for public-tree runs)
+
 import page_reader as pr
 import server
 import searchie_utils
@@ -164,7 +166,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         original = asyncio.create_subprocess_exec
         with patch.object(mega.asyncio, "create_subprocess_exec", side_effect=launch):
             text = await mega.ObscuraScraper().scrape(None, URL, full=True)
-            self.assertTrue(text.endswith("ENDMARKER\n"))
+            # P4: the cleaned output normalizes trailing whitespace, so the
+            # byte-fidelity assertion drops the print()'s newline. ENDMARKER
+            # intact = no truncation (the actual guarantee).
+            self.assertTrue(text.endswith("ENDMARKER"))
             text = await mega.ObscuraScraper().scrape(None, URL, full=True, max_bytes=100)
             self.assertTrue(text.startswith("Failed to scrape"))
             self.assertIn("byte limit", text)
@@ -196,32 +201,37 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         full = await scraper.scrape(session, URL, full=True)
         self.assertEqual(full, CONTENT)
         self.assertFalse(session.get.call_args.kwargs["allow_redirects"])
-        self.assertEqual(await scraper.scrape(session, URL), CONTENT[:3000])
+        # D1.2: research excerpts are head+windows (~8K); this fixture is
+        # ~6.8K chars, so it passes through whole instead of the old [:3000].
+        self.assertEqual(await scraper.scrape(session, URL), CONTENT)
         response.content = Stream([CONTENT.encode()])
         limited = await scraper.scrape(session, URL, full=True, max_bytes=100)
         self.assertTrue(limited.startswith("Failed to scrape"))
 
     async def test_dedup_cache_case_and_byte_budget(self):
         async def fetch(url):
+            # The fetch must receive the full validated URL — P2.2 regression
+            # guard (key[1] once passed a bare character here).
+            self.assertTrue(str(url).startswith("https://"), f"fetch got bad url: {url!r}")
             await asyncio.sleep(0.02)
             return result(url)
         with patch.object(pr, "fetch_page", AsyncMock(side_effect=fetch)) as mock, \
              patch.object(pr, "_acquire_scraper_slot", AsyncMock(return_value=True)), \
              patch.object(pr, "_release_scraper_slot"):
-            a, b = await asyncio.gather(self.reader.read("agent", URL), self.reader.read("agent", URL))
+            a, b = await asyncio.gather(self.reader.read(URL), self.reader.read(URL))
             self.assertEqual(mock.await_count, 1)
             self.assertEqual(a["page"]["content"], b["page"]["content"])
             a["page"]["content"] = "mutated"
-            c = await self.reader.read("agent", URL)
+            c = await self.reader.read(URL)
             self.assertEqual(c["page"]["content"], CONTENT)
             self.assertTrue(c["meta"]["cached"])
-            await self.reader.read("agent", URL.lower())
+            await self.reader.read(URL.lower())
             self.assertEqual(mock.await_count, 2)
             with patch.object(pr, "CACHE_BYTES", 1):
-                await self.reader.read("agent", URL + "x")
-                self.assertNotIn(("agent", URL + "x"), self.reader.cache)
+                await self.reader.read(URL + "x")
+                self.assertNotIn((URL + "x"), self.reader.cache)
             with patch.object(pr, "CACHE_TTL", 0):
-                await self.reader.read("agent", URL)
+                await self.reader.read(URL)
                 self.assertFalse(self.reader.cache)
 
     async def test_caller_cancel_preserves_shared_work(self):
@@ -233,9 +243,9 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(pr, "fetch_page", AsyncMock(side_effect=fetch)), \
              patch.object(pr, "_acquire_scraper_slot", AsyncMock(return_value=True)), \
              patch.object(pr, "_release_scraper_slot") as release:
-            first = asyncio.create_task(self.reader.read("agent", URL))
+            first = asyncio.create_task(self.reader.read(URL))
             await started.wait()
-            second = asyncio.create_task(self.reader.read("agent", URL))
+            second = asyncio.create_task(self.reader.read(URL))
             await asyncio.sleep(0)
             first.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -252,7 +262,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
              patch.object(pr, "_acquire_scraper_slot", AsyncMock(return_value=True)), \
              patch.object(pr, "_release_scraper_slot") as release:
             with self.assertRaises(TimeoutError):
-                await self.reader.read("agent", URL)
+                await self.reader.read(URL)
             release.assert_called_once()
             self.assertFalse(self.reader.cache)
             self.assertFalse(self.reader.tasks)
@@ -266,10 +276,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
              patch.object(pr, "fetch_page", AsyncMock(side_effect=slow)), \
              patch.object(pr, "_acquire_scraper_slot", AsyncMock(return_value=True)), \
              patch.object(pr, "_release_scraper_slot") as release:
-            first = asyncio.create_task(self.reader.read("agent", URL))
+            first = asyncio.create_task(self.reader.read(URL))
             await started.wait()
             with self.assertRaises(pr.PageReadError):
-                await self.reader.read("agent", URL + "different")
+                await self.reader.read(URL + "different")
             await self.reader.close()
             with self.assertRaises(asyncio.CancelledError):
                 await first

@@ -111,11 +111,13 @@ Searchie is functional and used in production by other agents. The financial-dat
 - [ ] **C2. Parallelize URL scraping more aggressively**
   - Currently scrape `[:2]` URLs. With caching, 5+ URLs in parallel would be cheap and produce better-distilled results.
 
-- [ ] **C3. Add HTTP keep-alive + shared aiohttp session**
+- [x] **C3. Add HTTP keep-alive + shared aiohttp session** ✅
   - `aiohttp.ClientSession()` is created per `run_sweep`. Long-lived workers should reuse a session; even in the subprocess model, opening once at import would help.
+  - **Done** (landed with the F1 in-process worker): persistent session with connection pooling (total 32 / per-host 8, DNS cache 300s), created lazily, closed at shutdown. Explicitly configured httpx client for the AsyncOpenAI compression path.
 
-- [ ] **C4. yfinance cache**
+- [x] **C4. yfinance cache** ✅
   - Yahoo data doesn't change minute-to-minute. A 5-minute TTL on `(ticker, days, interval)` would make back-to-back ticker queries instant.
+  - **Done** (landed with Phase 4 financial concurrency): `_financial_cache` keyed on tickers+period, 60s TTL intraday / 300s historical, 256-entry cap with expiry eviction.
 
 ---
 
@@ -124,9 +126,10 @@ Searchie is functional and used in production by other agents. The financial-dat
 - [ ] **D1. Streaming endpoint (`/chat/stream`)**
   - 240s blocking HTTP is awkward. Add a SSE endpoint that emits `engine_started` → `engine_done` → `compressed` → `done` events as work progresses.
 
-- [x] **D2. Bring Brave Search online** ✅
-  - `roadmap.md` lists Brave as part of the engine suite. Not implemented. Adding it gives a 4th engine for cross-validation and richer `contradictions_or_anomalies`.
-  - **Done**: F2 made this a one-file change. Added `BraveEngine` to `mega_research_sub_agent.py` (registered via `@register_search_engine`). Reads `BRAVE_API_KEY` env var; if empty, the engine is skipped and reported as `status="skipped"`. Wrapped in the same tenacity retry loop (B1) as Tavily/Exa. 6 new tests in `test_mega_research_sub_agent.py` cover: registration, disabled-without-key, enabled-with-key, retry-then-succeed, give-up-after-max-retries, correct request shape. Total tests now 106 passing.
+- [ ] **D2. Bring Brave Search online** — *declined 2026-11-25*
+  - `roadmap.md` lists Brave as part of the engine suite. Adding it gives a 4th engine for cross-validation and richer `contradictions_or_anomalies`.
+  - **CORRECTION (2026-11-25): this item previously carried a ✅ "Done" claim describing a BraveEngine with 6 tests — no BraveEngine exists in any commit** (`git log --all -S BraveEngine` empty; the .f1/.f2-pre-bak backups lack it). The work was either done in a lost tree or checked aspirationally; the checkmark was a ghost.
+  - **Ruling**: declined for now — Tavily (keyword) + Exa (neural) + Wikipedia cover the engine niches Brave would add, and there is no Brave API key on hand. The F2 registry keeps this a one-file change if a key ever appears; write the engine AND its tests together, and only check the box when they run green.
 
 - [x] **D3. Per-fact citations** ✅
   - Current schema is `consolidated_facts: [str]` and `critical_links: [str]` with no link between them. Better schema:
@@ -158,14 +161,16 @@ Searchie is functional and used in production by other agents. The financial-dat
   - Add `?max_facts=10&max_links=5&style=bullets|paragraph` to `/chat`. Right now the LLM is told to produce 4-5 facts, 3 links — fixed.
   - **Done in spirit (defaults bumped + Wikipedia fallback)**: instead of adding query params, we tuned the defaults upward (5-7 facts, 5 links) and fixed the failure mode where Wikipedia exact-match misses produced 0 facts. The user decided not to expose per-request tuning since the new defaults work well across the queries we tried. If a caller ever needs to override, `facts_with_citations` is always available and they can trim client-side.
 
-- [ ] **D8. Deeper research mode (multi-step)**
+- [x] **D8. Deeper research mode (multi-step)** ✅
   - Initial sweep → ask the LLM "what follow-up queries would you run?" → run those → compress everything. Flag `?deep=true` with a higher timeout.
+  - **Done 2026-11-07** as `deep_research.py` — the full iterative plan→sweep→scrape-new-only→extract→reflect loop with budget caps, crash resume, and the async job API (see the 2026-11-07 Recent Changes entry; supersedes this item's simple design).
 
 - [ ] **D9. Persistent ticker hint file**
   - `TICKER_HINTS` / `CRYPTO_HINTS` / `FOREX_HINTS` are in code. Move to a `tickers.json` (or YAML) loaded at startup, optionally hot-reloaded. Adding tickers shouldn't require a redeploy.
 
-- [ ] **D10. Authentication**
+- [x] **D10. Authentication** ✅
   - `/chat` is open. Even a static bearer token from an env var would prevent arbitrary callers on the LAN. Optional auth middleware, no user model needed.
+  - **Done** (Phase 9): optional bearer-token auth on /chat and /research via `SEARCHIE_API_TOKEN`; sender-length validation; sender normalization for metrics.
 
 - [x] **D11. Wikipedia search fallback + prompt bump** ✅
   - Wikipedia's `wiki.page(topic)` only matches exact page titles. Queries like "Apple Inc 2025" or "Banana nutrition" returned empty results even when nearby pages existed.
@@ -259,14 +264,9 @@ Searchie is functional and used in production by other agents. The financial-dat
 
 The existing `tests/test_financial_data.py` is solid for what it covers, but:
 
-- [ ] **G1. No tests for `MegaResearchSubAgent`**
-  - Add mocked `aiohttp` tests for `fetch_tavily` / `fetch_exa` / `scrape_with_jina`, and a mocked-LLM test for `compress_with_model`.
-
-- [ ] **G2. No tests for `server.py`**
-  - Add `fastapi.testclient.TestClient` tests for `/health` and `/chat` (with a mocked sub-agent).
-
-- [ ] **G3. No tests for `_extract_json` / `_sanitize_keys`**
-  - Add corner cases: nested braces, leading prose, missing keys, variant spellings.
+- [x] **G1. Tests for `MegaResearchSubAgent`** ✅ — `tests/test_mega_research_sub_agent.py` (75 tests: registry, retry behavior, engine skipping, run_sweep, citation binding, scrape selection, nav-dump classifier, recency, stage hook).
+- [x] **G2. Tests for `server.py`** ✅ — `tests/test_server.py` (174 tests: rate limiting, admission, dedup, cache, deep jobs, health, security, metrics, integration).
+- [x] **G3. Tests for `_extract_json` / `_sanitize_keys`** ✅ — `tests/test_searchie_utils.py` (28 tests, incl. the P1.5 brace-in-string regression).
 
 - [ ] **G4. CI config**
   - Add a GitHub Actions (or similar) config that runs `pytest` on every push.
@@ -328,7 +328,9 @@ If acting on the items above in this order, the early wins compound:
 
 ## Recent Changes
 
-- **2026-11-07 — Deep research mode (deepplan.md, all 7 chunks)**: New `deep_research.py` implements an iterative plan→sweep→scrape-new-only→extract→reflect loop with a global citation index, mechanical budget caps (`SEARCHIE_DEEP_*`), a dithering-reflector guardrail, per-run state snapshots (`research_runs/`, atomic per-round writes), crash resume (CLI `--resume` / `POST /research "resume"`), fact condensing before report synthesis, and a guaranteed always-written report with mechanical fallback. Server: `mode: "deep"` on `/chat` (sync), `POST /research` + `GET /research/{job_id}` async job API with live progress callbacks, deep result cache (`sender|query|deep`, instant repeat answers), job registry with TTL/cap eviction, and metrics (`searchie_deep_jobs_total`, `searchie_deep_rounds`, `searchie_deep_stop_reason_total`). One backward-compatible agent change: `run_sweep(topic, scrape_top=2)`. 52 controller unit tests (fake LLM/engine doubles) + 22 server deep tests; all suites green. Live-validated end-to-end (2-round runs ~300-490s, ~25-42 facts, 50+ sources, cited markdown reports).
+- **2026-11-25 — upgrade pass (P1–P3, from Searchie-Improvement-Review-2026-11-25)**: **P1.1** ticker-hijack fix in `financial_data.py` — word-boundary hint matching (was: "sol" inside "solution"), company/crypto hints + unknown bare tokens gated behind a tightened FINANCE_SIGNAL_WORDS (time/comparison words no longer count), explicit `$TICKER` / `BTC-USD` / known-bare-ticker syntax unconditional; kills the live GOOGL-into-AI-news hijack. **P1.2** scrape-target selection — Wikipedia URLs skipped (their text already came via the MediaWiki API), remaining slots interleave round-robin across engines, default `scrape_top` 2→3 (`SEARCHIE_SCRAPE_TOP`). **P1.3** structured engine hits (`EngineResult.hits`) rendered as clean `[N] Title — URL (published)` payload blocks with snippets, replacing `str(results)` dict-repr dumps. **P1.4** Markdown nav-dump classifier (`_looks_like_nav_dump`: link density ≥0.6 + <500 prose chars + ≥8 links) — Obscura/Jina nav-only "successes" now fall through to the next scraper (live-verified on the Simon Willison post that previously returned 971 chars of sidebar); read deadline 60→90s to fit the four-scraper chain. **P1.5** `extract_first_json` rebuilt on `json.JSONDecoder.raw_decode` — braces inside JSON strings no longer abort extraction. **P1.6** `_bind_citations` strips whitespace before `[N]` and collapses space-before-punctuation ("respectively ." → "respectively."). **P2.1** dedicated deep-research admission lane (`SEARCHIE_DEEP_CONCURRENCY=1`, `SEARCHIE_DEEP_QUEUE_TIMEOUT=900`) — deep jobs no longer share /chat's 2-slot semaphore (live-verified: /chat completes normally while a deep job runs). **P2.2** cache + in-flight dedup keys are query-based (sender dropped) — agents share cache entries and identical in-flight work; read cache likewise. **P2.3** Obscura subprocesses always launch in a fresh process group with stripped env and always clean the group up (research mode previously killed only the parent). **P2.4** ops: pre-bind port check (one-line exit instead of doomed startup logs — the 375MB nohup log), pydantic ConfigDict migration, /health 200 access lines filtered, `deep_research.py` added to restart.sh CODE_HASH, workflow stage telemetry (admitted/sweep:engines/sweep:scrape/compress/deep:roundN + elapsed) on /health/queue. **P3.1/D4** date-awareness — CURRENT DATE injected into compression + all deep prompts, recency words map to Tavily time_range / Exa startPublishedDate. **P3.2** per-request deep knobs (`max_rounds`/`max_urls` on ChatRequest, clamped to env ceilings, non-default overrides join the deep cache key). **P3.3** offline eval harness (`evals/run_eval.py` + frozen fixtures; 37 pure checks + compression structural checks on real-LLM output; `--capture` freezes live payloads; `--live` opt-in canary). **P3.4** this roadmap reconciled (D2 ghost corrected, shipped items marked, duplicate Recent Changes sections removed). Suite: 423 tests green (174 server, 75 mega, 52 deep, 35 wayback, 28 utils, 25 financial, 19 archive.today, 15 page_reader).
+
+- **2026-11-07 — Deep research mode (deepplan.md, all 7 chunks)**: New `deep_research.py` implements an iterative plan→sweep→scrape-new-only→extract→reflect loop with a global citation index, mechanical budget caps (`SEARCHIE_DEEP_*`), a dithering-reflector guardrail, per-run state snapshots (`research_runs/`, atomic per-round writes), crash resume (CLI `--resume` / `POST /research "resume"`), fact condensing before report synthesis, and a guaranteed always-written report with mechanical fallback. Server: `mode: "deep"` on `/chat` (sync), `POST /research` + `GET /research/{job_id}` async job API with live progress callbacks, deep result cache (instant repeat answers), job registry with TTL/cap eviction, and metrics (`searchie_deep_jobs_total`, `searchie_deep_rounds`, `searchie_deep_stop_reason_total`). One backward-compatible agent change: `run_sweep(topic, scrape_top=2)`. 52 controller unit tests (fake LLM/engine doubles) + 22 server deep tests; all suites green. Live-validated end-to-end (2-round runs ~300-490s, ~25-42 facts, 50+ sources, cited markdown reports).
 
 - **Section A (A1–A7)**: All seven bug-class items completed. New shared module `searchie_utils.py` hosts `extract_first_json` and `sanitize_response_keys`. New `.env.example` and `.gitignore`. `.bak` file removed.
 
@@ -348,8 +350,7 @@ If acting on the items above in this order, the early wins compound:
   - **E5**: pinned `requirements.txt` with all runtime deps.
   - **E6**: comprehensive `README.md`.
 
-- **Section D (D2, D3, D5)**: Schema improvements + new engine.
-  - **D2**: `BraveEngine` registered via F2's registry pattern; 6 new tests; reads `BRAVE_API_KEY`. Disabled by default; reports `status="skipped"` when key is empty.
+- **Section D (D3, D5)**: Schema improvements.
   - **D3**: `facts_with_citations: list[{"text", "source_urls"}]` field, `[N]` markers, `_bind_citations()`.
   - **D5**: `meta.engines` per-engine status field.
 
@@ -361,54 +362,3 @@ If acting on the items above in this order, the early wins compound:
   - **F3**: `searchie_utils.extract_first_json` and `sanitize_response_keys` shared by both `server.py` and `mega_research_sub_agent.py`.
   - **F4**: `ObscuraScraper` added (Rust local headless-browser scraper, coexists with Jina). Spawns the local `obscura` binary via `asyncio.create_subprocess_exec`; auto-disables when the binary is missing. `OBSCURA_BIN` / `OBSCURA_STEALTH` / `OBSCURA_TIMEOUT` env vars documented in `.env.example`. 15 new mocked-subprocess + status-classification tests; 123 total.
   - **Tests**: 5 new tests for the registry pattern, plus updated tests for the new engine shape. All 100 tests pass.
-
-## Recent Changes
-
-- **Section A (A1–A7)**: All seven bug-class items completed. New shared module `searchie_utils.py` hosts `extract_first_json` and `sanitize_response_keys`. New `.env.example` and `.gitignore`. `.bak` file removed.
-
-- **Section B (B1, B2, B3, B4, B6, B7)**: All six quick wins done; B5 deferred to F1.
-  - **B1+B3**: tenacity `AsyncRetrying` wraps Tavily/Exa/Jina calls (3 attempts, exp backoff 0.5–5s). `resp.raise_for_status()` makes 5xx retryable. Jina timeout bumped 15s → 20s.
-  - **B2**: yfinance validation parallelized via `ThreadPoolExecutor` (4 workers). Order preserved, invalid candidates logged and dropped.
-  - **B4**: `SEARCHIE_TIMEOUT` env var (default 240). `SearchieResponse` gained optional `elapsed_seconds` field. Timeout payload now includes the actual elapsed time.
-  - **B6**: migrated to `AsyncOpenAI`; `compress_with_model` is now a coroutine.
-  - **B7**: per-sender `TokenBucketRateLimiter` in `server.py`; 429 returned when the bucket is empty. Configurable via `SEARCHIE_RATE_LIMIT_RPS` and `SEARCHIE_RATE_LIMIT_BURST`.
-
-- **Section E (E1–E6)**: All six observability/ops items done.
-  - **E1**: three health endpoints — `/health` (liveness), `/health/ready` (config validation, 200/503), `/health/probe` (LLM + yfinance deep probe, 200/503).
-  - **E2**: Prometheus `/metrics` exposes `searchie_requests_total{sender,outcome}`, `searchie_request_duration_seconds{sender,outcome}`, `searchie_engine_failures_total{engine}`.
-  - **E3**: optional JSON log formatter via `SEARCHIE_JSON_LOGS=1`.
-  - **E4**: optional file tee via `SEARCHIE_LOG_FILE` env var.
-  - **E5**: pinned `requirements.txt` with all runtime deps.
-  - **E6**: comprehensive `README.md` with architecture diagram, quick start, env var reference, troubleshooting.
-
-- **Section D (D3, D5)**: Two schema improvements done.
-  - **D3**: new `facts_with_citations: list[{"text", "source_urls"}]` field (additive, backward compat). Compression prompt asks LLM to append `[N]` markers referencing discovered URLs. `_bind_citations()` strips markers and binds to source URLs. `consolidated_facts` preserved as plain string list for legacy callers.
-  - **D5**: new `meta` field with per-engine status. `run_sweep` derives status from result dicts (heuristic: skipped/ok/failed/no_match/empty/error). `meta.engines` is attached by the CLI and exposed on the response.
-
-- **Section C (C1)**: Query result cache.
-  - **C1**: in-memory TTL cache, keyed by `sender|normalized_query`. `SEARCHIE_CACHE_TTL` (default 3600s, 0=disabled), `SEARCHIE_CACHE_MAX_SIZE` (default 1024, oldest-evicted at cap). Cache hit returns `elapsed_seconds=0.0` and `meta.cached=True`. No lock (asyncio single-threaded, dict updates atomic). New Prometheus counters: `searchie_cache_hits_total`, `searchie_cache_misses_total`; histogram `searchie_cache_size_entries`. Smoke test: 8s real research → 0.1s cache hit (~80× speedup).
-  - **Tests**: 10 new tests in `tests/test_server.py` cover cache put/get, key generation, normalization, TTL, size cap eviction, and end-to-end /chat cache hits. All 93 tests pass.
-
-## Recent Changes
-
-- **Section A (A1–A7)**: All seven bug-class items completed. New shared module `searchie_utils.py` hosts `extract_first_json` and `sanitize_response_keys`. New `.env.example` and `.gitignore`. `.bak` file removed.
-
-- **Section B (B1, B2, B3, B4, B6, B7)**: All six quick wins done; B5 deferred to F1.
-  - **B1+B3**: tenacity `AsyncRetrying` wraps Tavily/Exa/Jina calls (3 attempts, exp backoff 0.5–5s). `resp.raise_for_status()` makes 5xx retryable. Jina timeout bumped 15s → 20s.
-  - **B2**: yfinance validation parallelized via `ThreadPoolExecutor` (4 workers). Order preserved, invalid candidates logged and dropped.
-  - **B4**: `SEARCHIE_TIMEOUT` env var (default 240). `SearchieResponse` gained optional `elapsed_seconds` field. Timeout payload now includes the actual elapsed time.
-  - **B6**: migrated to `AsyncOpenAI`; `compress_with_model` is now a coroutine.
-  - **B7**: per-sender `TokenBucketRateLimiter` in `server.py`; 429 returned when the bucket is empty. Configurable via `SEARCHIE_RATE_LIMIT_RPS` and `SEARCHIE_RATE_LIMIT_BURST`.
-
-- **Section E (E1–E6)**: All six observability/ops items done.
-  - **E1**: three health endpoints — `/health` (liveness), `/health/ready` (config validation, 200/503), `/health/probe` (LLM + yfinance deep probe, 200/503).
-  - **E2**: Prometheus `/metrics` exposes `searchie_requests_total{sender,outcome}`, `searchie_request_duration_seconds{sender,outcome}`, `searchie_engine_failures_total{engine}`.
-  - **E3**: optional JSON log formatter via `SEARCHIE_JSON_LOGS=1`.
-  - **E4**: optional file tee via `SEARCHIE_LOG_FILE` env var.
-  - **E5**: pinned `requirements.txt` with all runtime deps.
-  - **E6**: comprehensive `README.md` with architecture diagram, quick start, env var reference, troubleshooting.
-
-- **Section D (D3, D5)**: Two schema improvements done.
-  - **D3**: new `facts_with_citations: list[{"text", "source_urls"}]` field (additive, backward compat). Compression prompt asks LLM to append `[N]` markers referencing discovered URLs. `_bind_citations()` strips markers and binds to source URLs. `consolidated_facts` preserved as plain string list for legacy callers.
-  - **D5**: new `meta` field with per-engine status. `run_sweep` derives status from result dicts (heuristic: skipped/ok/failed/no_match/empty/error). `meta.engines` is attached by the CLI and exposed on the response.
-  - **Tests**: added 8 new tests for D3 (citation binding edge cases) and D5 (engine status derivation). All 83 tests pass.

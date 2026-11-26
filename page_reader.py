@@ -22,7 +22,18 @@ from yarl import URL
 from mega_research_sub_agent import SCRAPERS, _acquire_scraper_slot, _release_scraper_slot
 
 MAX_BYTES = max(1, int(os.getenv("SEARCHIE_READ_MAX_BYTES", "2097152")))
-TIMEOUT = max(1, float(os.getenv("SEARCHIE_READ_TIMEOUT", "60")))
+# P4 (2026-11-25): byte budget for the RAW rendered-HTML intermediate from
+# Obscura read-mode dumps. HTML is larger than the cleaned markdown it
+# becomes, so this is deliberately looser than MAX_BYTES (which still caps
+# the CLEANED content and every other scraper's output). A page whose HTML
+# exceeds this fails explicitly — no partial page, unchanged doctrine.
+MAX_HTML_BYTES = max(MAX_BYTES, int(os.getenv("SEARCHIE_READ_MAX_HTML_BYTES", str(8 * 1024 * 1024))))
+# 90s (P1.4 companion, 2026-11-25): the fallback chain is up to four
+# scrapers deep (Obscura → Jina → archive.today retries → Wayback/CDX), and
+# a fully bot-walled page consumed the whole 60s deadline mid-Wayback. 90s
+# leaves the last resort room to finish while staying well under caller
+# tool timeouts.
+TIMEOUT = max(1, float(os.getenv("SEARCHIE_READ_TIMEOUT", "90")))
 CACHE_TTL = max(0, float(os.getenv("SEARCHIE_READ_CACHE_TTL", "300")))
 CACHE_BYTES = max(0, int(os.getenv("SEARCHIE_READ_CACHE_BYTES", "16777216")))
 MAX_PENDING = max(1, int(os.getenv("SEARCHIE_READ_MAX_PENDING", "32")))
@@ -120,7 +131,15 @@ async def fetch_page(raw_url: str) -> dict:
                 if not scraper.enabled or (scraper.name == "jina" and not ALLOW_JINA):
                     continue
                 try:
-                    body = await scraper.scrape(session, requested_url, full=True, max_bytes=MAX_BYTES)
+                    # P4: Obscura's read-mode output is cleaned main-content
+                    # markdown (its raw HTML intermediate gets the looser
+                    # MAX_HTML_BYTES budget); Jina is already a readability
+                    # extractor server-side. The rawfile/pdf fast-path
+                    # scrapers (D2.2) also carry large intermediates. MAX_BYTES
+                    # still caps every
+                    # scraper's RETURNED body.
+                    scraper_max = MAX_HTML_BYTES if scraper.name in ("obscura", "rawfile", "pdf") else MAX_BYTES
+                    body = await scraper.scrape(session, requested_url, full=True, max_bytes=scraper_max)
                     if not body or not body.strip() or body.startswith("Failed to scrape"):
                         raise PageReadError(body or "Empty scraper output")
                     if len(body.encode("utf-8")) > MAX_BYTES:
@@ -129,6 +148,10 @@ async def fetch_page(raw_url: str) -> dict:
                     attempts.append({"scraper": scraper.name, "status": "failed", "error": str(exc)[:500]})
                     continue
                 attempts.append({"scraper": scraper.name, "status": "ok"})
+                # P4: honesty flag — obscura read bodies are main-content
+                # extractions, not verbatim chrome-wrapped rendering (same
+                # provenance discipline as the archived-copy provenance note).
+                cleaned = scraper.name == "obscura"
                 return {
                     "mode": "read",
                     "page": {"requested_url": requested_url, "final_url": None,
@@ -137,7 +160,8 @@ async def fetch_page(raw_url: str) -> dict:
                              "content_chars": len(body), "fetched_at": time.time()},
                     "critical_links": [requested_url],
                     "meta": {"llm_used": False, "cached": False, "scraper_attempts": attempts,
-                             "external_reader_used": scraper.name == "jina"},
+                             "external_reader_used": scraper.name == "jina",
+                             "content_cleaned": cleaned},
                 }
             raise PageReadError("; ".join(f"{a['scraper']}: {a['error']}" for a in attempts)
                                 or "No enabled page scrapers available")
@@ -178,8 +202,12 @@ class PageReader:
                 self.cache_size += size
             return result
 
-    async def read(self, sender: str, url: str) -> dict:
-        key = (sender, validate_url(url))
+    async def read(self, url: str) -> dict:
+        # P2.2 (2026-11-25): the cache/dedup key is the URL alone — a page is
+        # the same page no matter which agent asked, so concurrent reads from
+        # different senders share one fetch and repeat reads hit cache.
+        # Rate limiting and metrics remain per-sender upstream in server.py.
+        key = validate_url(url)
         now = time.monotonic()
         for old_key, (created, _, _) in list(self.cache.items()):
             if now - created >= CACHE_TTL:
@@ -194,7 +222,7 @@ class PageReader:
         if task is None:
             if len(self.tasks) >= MAX_PENDING:
                 raise PageReadError("Page reader queue is full; retry later")
-            task = asyncio.create_task(self._run(key, key[1]))
+            task = asyncio.create_task(self._run(key, url))
             self.tasks[key] = task
             def done(future):
                 self.tasks.pop(key, None)

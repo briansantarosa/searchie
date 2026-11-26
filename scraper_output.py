@@ -45,8 +45,12 @@ async def bounded_process_output(proc, max_bytes: int) -> tuple[bytes, bytes]:
 async def stop_process_group(proc) -> None:
     # Full-page processes start in their own session. Kill the whole group,
     # including worker children, even if the parent has already exited.
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    # P2.3 (2026-11-25): pid is validated so a non-int (mocked in tests,
+    # already-reaped object) degrades to a plain wait instead of raising.
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     await proc.wait()
