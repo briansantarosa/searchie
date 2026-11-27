@@ -140,6 +140,42 @@ async def _run_in_financial_executor(func, *args):
     return await loop.run_in_executor(executor, func, *args)
 
 
+def _close_thread_local_curl() -> None:
+    """Join curl_cffi's async-DNS zombie threads on the owning worker thread.
+
+    fork-safety (2026-11-27): yfinance's shared curl_cffi Session is created
+    with use_thread_local_curl=True (curl_cffi default), so each executor
+    thread parks a native Curl handle in threading.local(). Every handle owns
+    an async DNS-resolver thread that exits ~2s (CURL_MOOC_TICKS/idle) after
+    its last lookup and parks its pthread_t on libcurl's zombie_list, to be
+    joined by the NEXT request or curl_easy_cleanup on that same thread.
+    Financial worker threads idle for minutes/hours between tasks, so those
+    zombies linger in thread-locals. If the process then forks a subprocess
+    (Obscura/pdftotext spawns), uvloop's child-side PyOS_AfterFork_Child()
+    tears down the other threads' thread-locals IN THE FORK CHILD and
+    finalizes the stale Curl handle there — pthread_join()ing a thread whose
+    stack is long unmapped -> SIGSEGV before exec. From 2026-11-26 22:07
+    (first financial-path activation) every subprocess spawn from the server
+    died with exit -11 until this was diagnosed.
+
+    Closing the per-thread handle here is idempotent (curl.close() guards on
+    self._curl) and the Session.curl property lazily recreates a fresh handle
+    on next use in the same thread — zombies are joined while the owning
+    thread and its stacks are alive and mapped, leaving nothing dangerous
+    for a fork child to finalize.
+    """
+    try:
+        from yfinance.data import YfData  # process-wide singleton (SingletonMeta)
+        sess = getattr(YfData(), "_session", None)
+        loc = getattr(sess, "_local", None)  # absent unless use_thread_local_curl
+        curl = getattr(loc, "curl", None) if loc is not None else None
+        if curl is not None:
+            curl.close()
+            loc.curl = None
+    except Exception as e:  # cleanup must never break the financial task
+        logger.debug("[Financial] thread-local curl cleanup skipped: %s", e)
+
+
 # --- Name -> Ticker hints (top ~50 common assets) ---------------------------
 
 # Stocks
@@ -309,6 +345,10 @@ def _validate_with_yfinance(ticker: str) -> bool:
     except Exception as e:
         logger.debug("validate('%s') failed: %s", ticker, e)
         return False
+    finally:
+        # fork-safety (2026-11-27): join curl_cffi DNS zombies on THIS thread
+        # before returning — see _close_thread_local_curl().
+        _close_thread_local_curl()
 
 
 async def validate_tickers_async(tickers: list[str]) -> list[str]:
@@ -551,6 +591,10 @@ def _fetch_chart_sync(ticker: str, days: int, interval: str) -> Optional[dict]:
     except Exception as e:
         logger.error("[Financial] _fetch_chart_sync(%s) failed: %s", ticker, e)
         return None
+    finally:
+        # fork-safety (2026-11-27): join curl_cffi DNS zombies on THIS thread
+        # before returning — see _close_thread_local_curl().
+        _close_thread_local_curl()
 
 
 async def fetch_charts_parallel(

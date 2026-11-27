@@ -430,10 +430,11 @@ class TestEngineRegistry(unittest.TestCase):
         )
         # D2.2 (2026-11-25): the raw-text/PDF fast-path scrapers register
         # BEFORE Obscura — they cost ~0ms for URLs outside their format and
-        # win the chain for github/hf blobs and PDFs.
+        # win the chain for github/hf blobs and PDFs. D5 (2026-11-27): the
+        # PubMed/PMC official-API fast-path likewise.
         self.assertEqual(
             [s.name for s in m.SCRAPERS],
-            ["rawfile", "pdf", "obscura", "jina", "archivetoday", "wayback"],
+            ["rawfile", "pdf", "pubmed", "obscura", "jina", "archivetoday", "wayback"],
         )
 
     def test_register_search_engine_decorator(self):
@@ -1293,6 +1294,139 @@ class TestPdfScraper(unittest.TestCase):
         args = exec_mock.call_args[0]
         self.assertEqual(args[0], "/usr/bin/pdftotext")
         self.assertEqual(list(args[1:3]), ["-", "-"])
+
+
+class TestPubMedScraper(unittest.TestCase):
+    """D5 (2026-11-27): official-API fast-path for PubMed/PMC URLs."""
+
+    EFETCH_XML = b"""<?xml version="1.0"?>
+    <PubmedArticleSet>
+      <PubmedArticle>
+        <MedlineCitation><PMID Version="1">42160071</PMID>
+          <Article>
+            <Journal><Title>JAMA psychiatry</Title><ISOAbbreviation>JAMA Psychiatry</ISOAbbreviation>
+              <JournalIssue><PubDate><Year>2026</Year><Month>Jul</Month></PubDate></JournalIssue>
+            </Journal>
+            <ArticleTitle>Military sexual trauma in the United States &amp; veterans</ArticleTitle>
+            <Abstract><AbstractText Label="Importance">Prevalence is high.</AbstractText>
+              <AbstractText>Plain continuation text.</AbstractText></Abstract>
+            <AuthorList>
+              <Author><LastName>Monteith</LastName><Initials>LL</Initials></Author>
+              <Author><LastName>Kittel</LastName><Initials>JA</Initials></Author>
+              <Author><CollectiveName>VA MST Study Group</CollectiveName></Author>
+            </AuthorList>
+          </Article>
+        </MedlineCitation>
+        <PubmedData><ArticleIdList>
+            <ArticleId IdType="pubmed">42160071</ArticleId>
+            <ArticleId IdType="doi">10.1001/jamapsychiatry.2026.1203</ArticleId>
+          </ArticleIdList></PubmedData>
+      </PubmedArticle>
+    </PubmedArticleSet>"""
+
+    BIOC_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <collection><source>BioC-API</source>
+      <document><id>10175204</id>
+        <passage><infon key="section_type">TITLE</infon><text>Military Sexual Trauma Among Women Veterans</text></passage>
+        <passage><infon key="section_type">ABSTRACT</infon><text>Background cohort of veterans.</text></passage>
+        <passage><infon key="section_type">INTRO</infon><text>Introduction paragraph with enough words to pass the minimum length threshold for usability checks in this suite.</text></passage>
+        <passage><infon key="section_type">RESULTS</infon><text>Results paragraph reporting prevalence estimates and odds ratios for the cohort.</text></passage>
+      </document>
+    </collection>"""
+
+    def _run(self, coro):
+        return asyncio.new_event_loop().run_until_complete(coro)
+
+    def _session_returning(self, payload_by_marker):
+        """session.get(url) -> HTTP 200 whose body is chosen by URL substring."""
+        session = MagicMock()
+
+        def get(url, *a, **k):
+            for marker, payload in payload_by_marker.items():
+                if marker in url:
+                    resp = MagicMock()
+                    resp.status = 200
+                    resp.raise_for_status.return_value = None
+
+                    class _Stream:
+                        def __init__(self, data):
+                            self._data = data
+
+                        async def read(self, size=-1):
+                            out, self._data = self._data, b""
+                            return out
+
+                    resp.content = _Stream(payload)
+                    return _AsyncContextManager(resp)
+            raise AssertionError(f"unexpected URL fetched: {url}")
+
+        session.get = get
+        return session
+
+    def test_fast_noop_for_other_urls(self):
+        result = self._run(m.PubMedScraper().scrape(MagicMock(), "https://example.com/post"))
+        self.assertTrue(result.startswith("Failed to scrape"))
+        self.assertIn("not a PubMed/PMC URL", result)
+
+    def test_pmid_url_via_efetch(self):
+        session = self._session_returning({"efetch.fcgi": self.EFETCH_XML})
+        result = self._run(m.PubMedScraper().scrape(
+            session, "https://pubmed.ncbi.nlm.nih.gov/42160071/"))
+        self.assertIn("# Military sexual trauma in the United States & veterans", result)
+        self.assertIn("Monteith LL, Kittel JA, VA MST Study Group", result)
+        self.assertIn("**Journal:** JAMA psychiatry · 2026", result)
+        self.assertIn("**Importance:** Prevalence is high.", result)
+        self.assertIn("Plain continuation text.", result)
+        self.assertIn("doi.org/10.1001/jamapsychiatry.2026.1203", result)
+
+    def test_pmc_oa_full_text(self):
+        session = self._session_returning({"pmcoa.cgi": self.BIOC_XML})
+        result = self._run(m.PubMedScraper().scrape(
+            session, "https://pmc.ncbi.nlm.nih.gov/articles/PMC10175204/"))
+        self.assertIn("# Military Sexual Trauma Among Women Veterans", result)
+        self.assertIn("## Results", result)
+        self.assertIn("prevalence estimates", result)
+
+    def test_legacy_ncbi_pmc_url_matches(self):
+        session = self._session_returning({"pmcoa.cgi": self.BIOC_XML})
+        result = self._run(m.PubMedScraper().scrape(
+            session, "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC10175204/"))
+        self.assertIn("# Military Sexual Trauma", result)
+
+    def test_pmc_not_oa_falls_back_to_europepmc(self):
+        epmc = (b'{"resultList":{"result":[{"title":"Military Sexual Trauma Among Women Veterans",'
+                b'"authorString":"Monteith LL, Kittel JA","pubYear":"2022",'
+                b'"journalInfo":{"journal":{"title":"J Interpers Violence"}},'
+                b'"pmid":"36695157","abstractText":"Cohort of <i>veterans</i> studied."}]}}')
+        session = self._session_returning({
+            "pmcoa.cgi": b"[Error] : No result can be found.",
+            "europepmc": epmc,
+        })
+        result = self._run(m.PubMedScraper().scrape(
+            session, "https://pmc.ncbi.nlm.nih.gov/articles/PMC9907123/"))
+        self.assertIn("# Military Sexual Trauma Among Women Veterans", result)
+        self.assertIn("Monteith LL, Kittel JA", result)
+        self.assertIn("Cohort of veterans studied.", result)  # XML tags stripped
+        self.assertIn("**PMID:** 36695157", result)
+
+    def test_pmc_no_record_anywhere(self):
+        session = self._session_returning({
+            "pmcoa.cgi": b"[Error] : No result can be found.",
+            "europepmc": b'{"resultList":{"result":[]}}',
+        })
+        result = self._run(m.PubMedScraper().scrape(
+            session, "https://pmc.ncbi.nlm.nih.gov/articles/PMC99999999/"))
+        self.assertTrue(result.startswith("Failed to scrape"))
+        self.assertIn("no Europe PMC record", result)
+
+    def test_efetch_http_error(self):
+        session = MagicMock()
+        resp = MagicMock()
+        resp.raise_for_status.side_effect = Exception("HTTP 500")
+        session.get = lambda *a, **k: _AsyncContextManager(resp)
+        result = self._run(m.PubMedScraper().scrape(
+            session, "https://pubmed.ncbi.nlm.nih.gov/42160071/"))
+        self.assertTrue(result.startswith("Failed to scrape"))
 
 
 class TestFocusExcerpt(unittest.TestCase):

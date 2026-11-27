@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import shutil
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional, Protocol
@@ -818,11 +819,258 @@ class PdfScraper(Scraper):
         return text
 
 
+# D5 (2026-11-27): PubMed/PMC fast-path scraper via the OFFICIAL NCBI APIs.
+# PubMed and PMC are the chain's worst scrape targets — Jina is CAPTCHA-walled
+# on them, Obscura renders a DOM the main-content cleaner cannot parse,
+# archive.today's /newest/ redirect handling fails, and fresh PMIDs have no
+# Wayback snapshot. But NCBI hands the data out: EFetch (citation XML —
+# title, complete author list, journal, abstract, DOI) for any PMID, and the
+# PMC OA BioC API (full-text XML) for open-access PMCIDs, both key-less at
+# Searchie's volume (E-utilities: 3 req/s key-less; a free key = 10). The
+# author-list queries the research model actually asks for are served
+# directly and completely. Registered BEFORE Obscura like rawfile/pdf — a
+# host+shape match, so ordinary pages still cost ~0ms here.
+
+PUBMED_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+EUROPEPMC_API_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+PMCOA_BIOC_URL = "https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi"
+PUBMED_HTTP_TIMEOUT = 25
+PUBMED_MAX_BYTES = max(1, int(os.environ.get("SEARCHIE_PUBMED_MAX_BYTES", str(2 * 1024 * 1024))))
+PUBMED_SCRAPER_DISABLED = os.environ.get(
+    "SEARCHIE_PUBMED_SCRAPER", "1").strip().lower() in ("0", "false", "no")
+
+_PMID_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?pubmed\.ncbi\.nlm\.nih\.gov/(\d+)(?:[/?#].*)?$")
+_PMC_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:pmc\.ncbi\.nlm\.nih\.gov/articles/"
+    r"|ncbi\.nlm\.nih\.gov/pmc/articles/)PMC(\d+)(?:[/?#].*)?$")
+
+# BioC section_type -> markdown heading; passage order is preserved.
+_BIOC_SECTION_HEADINGS = {
+    "TITLE": None, "ABSTRACT": "Abstract", "BACKGROUND": "Background",
+    "INTRO": "Introduction", "METHODS": "Methods", "METHOD": "Methods",
+    "RESULTS": "Results", "RESULT": "Results", "DISCS": "Discussion",
+    "DISCUSS": "Discussion", "DISCUSSION": "Discussion",
+    "CONCL": "Conclusions", "CONCLUSION": "Conclusions",
+    "FIG": "Figures", "TAB": "Tables", "SUPPL": "Supplementary material",
+    "ACK_FUND": "Acknowledgments", "ETHICS": "Ethics",
+    "DATA": "Data availability", "REF": "References",
+}
+
+
+def _xml_text(el) -> str:
+    """All text content of an ElementTree element, markup stripped, collapsed."""
+    if el is None:
+        return ""
+    return re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+
+
+def _pubmed_markdown_from_efetch(xml_bytes: bytes, pmid: str) -> str:
+    """EFetch PubmedArticle XML -> clean citation markdown."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        raise ValueError(f"EFetch returned unparseable XML: {e}")
+    art = root.find(".//PubmedArticle")
+    if art is None:
+        # EFetch also reports bad IDs as <ERROR>text</ERROR>
+        err = _xml_text(root.find(".//ERROR"))
+        raise ValueError(err or f"EFetch returned no article record for PMID {pmid}")
+    title = _xml_text(art.find(".//ArticleTitle"))
+    if not title:
+        raise ValueError(f"EFetch record for PMID {pmid} has no title")
+    authors: list[str] = []
+    for a in art.findall(".//AuthorList/Author"):
+        coll = a.find("CollectiveName")
+        if coll is not None:
+            authors.append(_xml_text(coll))
+            continue
+        last = _xml_text(a.find("LastName"))
+        initials = _xml_text(a.find("Initials"))
+        if last:
+            authors.append(f"{last} {initials}".strip())
+    abstract_parts: list[str] = []
+    for ab in art.findall(".//Abstract/AbstractText"):
+        text = _xml_text(ab)
+        if text:
+            label = ab.get("Label")
+            abstract_parts.append(f"**{label}:** {text}" if label else text)
+    journal = (_xml_text(art.find(".//Journal/Title"))
+               or _xml_text(art.find(".//Journal/ISOAbbreviation")))
+    year = (_xml_text(art.find(".//Journal/JournalIssue/PubDate/Year"))
+            or _xml_text(art.find(".//Journal/JournalIssue/PubDate/MedlineDate"))
+            or _xml_text(art.find(".//ArticleDate/Year")))
+    doi = ""
+    for aid in art.findall(".//ArticleIdList/ArticleId"):
+        if aid.get("IdType") == "doi":
+            doi = _xml_text(aid)
+            break
+    lines = [f"# {title}"]
+    if authors:
+        lines += ["", f"**Authors:** {', '.join(authors)}"]
+    meta = [x for x in (journal, year) if x]
+    if meta:
+        lines.append(f"**Journal:** {' · '.join(meta)}")
+    if doi:
+        lines.append(f"**DOI:** https://doi.org/{doi}")
+    lines.append(f"**PMID:** {pmid} (https://pubmed.ncbi.nlm.nih.gov/{pmid}/)")
+    if abstract_parts:
+        lines += ["", "## Abstract", ""] + abstract_parts
+    else:
+        lines += ["", "(No abstract available in PubMed for this record.)"]
+    return "\n".join(lines)
+
+
+def _pmc_markdown_from_bioc(xml_bytes: bytes, pmc_id: str) -> str:
+    """PMC OA BioC XML -> markdown. Raises ValueError when not open access."""
+    if xml_bytes.lstrip()[:7] == b"[Error]":
+        # pmcoa.cgi's plain-text error for IDs outside the OA subset
+        raise ValueError(f"{pmc_id} is not in the PMC open-access subset")
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        raise ValueError(f"PMC OA service returned unparseable XML: {e}")
+    doc = root.find("document")
+    if doc is None:
+        raise ValueError(f"{pmc_id} is not in the PMC open-access subset")
+    lines: list[str] = []
+    last_heading: Optional[str] = None
+    for passage in doc.findall("passage"):
+        text = _xml_text(passage.find("text"))
+        if not text:
+            continue
+        sec = (passage.findtext("infon[@key='section_type']") or "").upper()
+        if sec == "TITLE":
+            lines.append(f"# {text}")
+            last_heading = None
+            continue
+        heading = _BIOC_SECTION_HEADINGS.get(sec, sec.title() if sec else None)
+        if heading and heading != last_heading:
+            lines += ["", f"## {heading}", ""]
+            last_heading = heading
+        elif lines:
+            lines.append("")
+        lines.append(text)
+    body = "\n".join(lines).strip()
+    if len(body) < 200:
+        raise ValueError(f"{pmc_id} full text was too short to be usable")
+    return body
+
+
+@register_scraper
+class PubMedScraper(Scraper):
+    """PubMed / PMC pages via the official NCBI APIs (D5, 2026-11-27).
+
+    pubmed.ncbi.nlm.nih.gov/<PMID>       -> EFetch citation XML as markdown
+        (title, complete author list, journal/year, DOI, abstract).
+    pmc.ncbi.nlm.nih.gov/articles/PMC<x>  -> PMC OA BioC full-text XML when
+        the article is open access (incl. author manuscripts); otherwise the
+        Europe PMC core record (citation + abstract) for that PMCID.
+
+    Non-PubMed URLs raise immediately (fast no-op in the chain).
+    """
+    name = "pubmed"
+
+    @property
+    def enabled(self) -> bool:
+        return not PUBMED_SCRAPER_DISABLED
+
+    async def scrape(self, session: aiohttp.ClientSession, url: str, *,
+                     full: bool = False, max_bytes: int = _DEFAULT_SCRAPE_MAX_BYTES,
+                     focus: Optional[str] = None) -> str:
+        # Chain convention (like Obscura/Jina): failures are RETURNED as
+        # "Failed to scrape ..." strings, never raised. The not-my-format
+        # case lands here too — a fast no-op for the next scraper.
+        try:
+            m = _PMID_URL_RE.match(url.strip())
+            if m:
+                body = await self._fetch_pubmed_abstract(session, m.group(1))
+            else:
+                pm = _PMC_URL_RE.match(url.strip())
+                if not pm:
+                    raise ValueError("not a PubMed/PMC URL")
+                body = await self._fetch_pmc(session, pm.group(1))
+            if len(body.encode("utf-8", errors="replace")) > max_bytes:
+                body = body[:max_bytes] + "\n\n[Truncated to byte budget]"
+            return body if full else _focused_excerpt(body, focus)
+        except Exception as e:  # noqa: BLE001 — scraper-chain failure convention
+            logger.error("[Sub-Agent] Failed to scrape %s via pubmed: %s", url, e)
+            return f"Failed to scrape {url}: {e}"
+
+    async def _fetch_pubmed_abstract(self, session: aiohttp.ClientSession,
+                                     pmid: str) -> str:
+        xml_bytes = await self._get(
+            session, f"{PUBMED_EFETCH_URL}?db=pubmed&id={pmid}&retmode=xml")
+        return _pubmed_markdown_from_efetch(xml_bytes, pmid)
+
+    async def _fetch_pmc(self, session: aiohttp.ClientSession, pmc_num: str) -> str:
+        pmc_id = f"PMC{pmc_num}"
+        try:
+            xml_bytes = await self._get(
+                session, f"{PMCOA_BIOC_URL}/BioC_xml/{pmc_id}/unicode")
+            return _pmc_markdown_from_bioc(xml_bytes, pmc_id)
+        except ValueError:
+            pass  # not open access -> Europe PMC metadata fallback below
+        body = await self._pmc_via_europepmc(session, pmc_id)
+        if body is None:
+            raise ValueError(
+                f"{pmc_id} is not in the PMC open-access subset and has no Europe PMC record")
+        return body
+
+    async def _pmc_via_europepmc(self, session: aiohttp.ClientSession,
+                                 pmc_id: str) -> Optional[str]:
+        """Europe PMC core record for a PMCID (abstract + citation when not OA).
+
+        Preferred over NCBI's ID converter: one key-less hop returns the full
+        citation JSON, and the endpoint has no observed per-IP 429s at our
+        volume (the idconv redirect chain rate-limited in live testing).
+        """
+        url = (f"{EUROPEPMC_API_URL}?query=PMCID:{pmc_id}"
+               "&resultType=core&format=json")
+        try:
+            data = json.loads((await self._get(session, url)).decode("utf-8", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            return None
+        results = (data.get("resultList") or {}).get("result") or []
+        if not results:
+            return None
+        r = results[0]
+
+        def _clean(s: str) -> str:
+            return re.sub(r"<[^>]+>", "", s or "").strip()
+
+        title = _clean(r.get("title", ""))
+        if not title:
+            return None
+        lines = [f"# {title}"]
+        if r.get("authorString"):
+            lines += ["", f"**Authors:** {_clean(r['authorString'])}"]
+        journal = ((r.get("journalInfo") or {}).get("journal") or {}).get("title", "")
+        meta = [x for x in (journal, r.get("pubYear", "")) if x]
+        if meta:
+            lines.append(f"**Journal:** {' · '.join(meta)}")
+        if r.get("doi"):
+            lines.append(f"**DOI:** https://doi.org/{r['doi']}")
+        if r.get("pmid"):
+            lines.append(f"**PMID:** {r['pmid']} (https://pubmed.ncbi.nlm.nih.gov/{r['pmid']}/)")
+        abstract = _clean(r.get("abstractText", ""))
+        if abstract:
+            lines += ["", "## Abstract", "", abstract]
+        else:
+            lines += ["", "(No abstract available for this record.)"]
+        return "\n".join(lines)
+
+    async def _get(self, session: aiohttp.ClientSession, url: str) -> bytes:
+        async with session.get(url, timeout=PUBMED_HTTP_TIMEOUT) as resp:
+            resp.raise_for_status()
+            return await read_bounded(resp.content, PUBMED_MAX_BYTES)
+
+
 # F3: Obscura registers BEFORE Jina so `active_scrapers[0]` picks the local
 # fast path when both are enabled. If Obscura's binary is missing it reports
 # enabled=False and Jina is used unchanged. (D2.2: the rawfile/pdf fast-path
 # scrapers above register before Obscura — they cost ~0ms for URLs outside
-# their format.)
+# their format. D5: the PubMed/PMC API fast-path likewise.)
 @register_scraper
 class ObscuraScraper(Scraper):
     """Local headless-browser scraper using Obscura (Rust, CDP-compatible).

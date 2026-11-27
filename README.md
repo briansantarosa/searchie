@@ -9,7 +9,7 @@ Two research modes: the classic **single-shot sweep** (one query → one compres
 Given a research query, Searchie will:
 
 1. **Run multiple search engines in parallel** — Wikipedia (background), Tavily (curated web), Exa (neural concept search).
-2. **Deep-scrape the top URLs** via Obscura (local Rust headless browser, default), Jina Reader (hosted fallback), archive.today (fresh archived copies), or the Wayback Machine (archived copy, last resort). Returns clean markdown.
+2. **Deep-scrape the top URLs** via the PubMed/PMC official-API fast path (D5: EFetch citation XML for PMIDs, PMC OA full text for open-access PMCIDs), Obscura (local Rust headless browser, default), Jina Reader (hosted fallback), archive.today (fresh archived copies), or the Wayback Machine (archived copy, last resort). Returns clean markdown.
 3. **Compress everything** with a local LLM (Qwen-class by default) into a small JSON payload:
    ```json
    {
@@ -44,6 +44,7 @@ session, shared result cache.
                           ┌─────────────────────────────────────┐
                           │ MegaResearchSubAgent (singleton)    │
                           │  - Wikipedia + Tavily + Exa         │
+                          │  - PubMed/PMC API fast path (D5)    │
                           │  - Obscura | Jina deep scrape (F3)  │
                           │  - AsyncOpenAI → your LLM           │
                           │  - tenacity retries on 5xx/timeout  │
@@ -189,6 +190,8 @@ See [`apispec.md`](apispec.md) for the full schema. Summary:
 | `SEARCHIE_DEEP_SCRAPES_PER_ROUND` | `8`                                | Deep mode: max URLs scraped per round (consensus-ranked) |
 | `SEARCHIE_RAW_TEXT_MAX_BYTES` | `4194304`                              | Byte cap for GitHub/HF raw-text fast-path fetches |
 | `SEARCHIE_PDF_MAX_BYTES`      | `10485760`                             | Byte cap for PDF downloads before local pdftotext extraction |
+| `SEARCHIE_PUBMED_SCRAPER`     | `1`                                    | PubMed/PMC official-API fast path (EFetch citations, PMC OA full text); `0` disables |
+| `SEARCHIE_PUBMED_MAX_BYTES`   | `2097152`                              | Byte cap per PubMed/PMC API response body |
 | `SEARCHIE_DEEP_PERSIST`     | `1`                                      | Deep mode: persist run state to `research_runs/` after each round (0=off) |
 | `SEARCHIE_DEEP_RUN_DIR`     | `<project>/research_runs`                | Deep mode: where run snapshots are written |
 | `SEARCHIE_DEEP_JOB_TTL`     | `3600`                                   | Deep jobs: how long finished job records stay pollable (seconds) |

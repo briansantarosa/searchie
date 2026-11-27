@@ -32,9 +32,11 @@ default overrides join the deep result-cache key.
 ### Single-URL reading
 
 Optional `mode` is `auto` (default), `research`, or `read`. In auto mode, a
-single absolute HTTP(S) URL routes to the existing Obscura → Jina →
-archive.today → Wayback scraper chain instead of financial analysis, search
-engines, or LLM compression. Jina is the first fallback; archived-copy
+single absolute HTTP(S) URL routes to the existing PubMed/PMC API fast path
+(pubmed.ncbi.nlm.nih.gov PMIDs → EFetch citation XML; pmc.ncbi.nlm.nih.gov
+PMCIDs → PMC OA full text, Europe PMC citation fallback) or the
+Obscura → Jina → archive.today → Wayback scraper chain instead of financial
+analysis, search engines, or LLM compression. Jina is the first fallback; archived-copy
 scrapers are the last resort for bot-walled pages when both live scrapers
 fail (archive.today first — freshest for news — then the Wayback Machine).
 Disable Jina with `SEARCHIE_READ_ALLOW_JINA=0`, archive.today with

@@ -2033,4 +2033,12 @@ if __name__ == "__main__":
     # P2.4: quiet the liveness-probe access spam (health endpoint only).
     logging.getLogger("uvicorn.access").addFilter(_HealthAccessLogFilter())
     logger.info("[STARTUP] Searchie API listening on %s:%d …", host, port)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    # fork-safety (2026-11-27): run on stdlib asyncio, NOT uvloop. uvloop's
+    # UVProcess child path calls PyOS_AfterFork_Child() between fork and
+    # exec, which finalizes other threads' C state in the fork child —
+    # observed 2026-11-26 22:07 onward as SIGSEGV (exit -11) on EVERY
+    # Obscura/pdftotext spawn once yfinance had parked thread-local Curl
+    # handles on the financial executor threads. stdlib asyncio's
+    # _posixsubprocess child goes straight to execve with no C finalizers.
+    # Belt-and-suspenders with _close_thread_local_curl() in financial_data.
+    uvicorn.run(app, host=host, port=port, log_level="info", loop="asyncio")

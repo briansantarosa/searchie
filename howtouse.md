@@ -97,7 +97,8 @@ Use `mode: "read"` to require a URL, or `mode: "research"` to research a URL ins
 Questions containing URLs still use research. Bearer authentication, if configured,
 and per-sender rate limits apply to both modes.
 
-Direct reads use the existing Obscura → Jina → archive.today → Wayback
+Direct reads use the existing PubMed/PMC API fast path (PMIDs and PMCIDs),
+then the Obscura → Jina → archive.today → Wayback
 scraper chain, so JavaScript rendering works and research shares the same
 tooling. The archived-copy scrapers run only when both live-page scrapers
 fail, and prepend a provenance note naming the snapshot source and timestamp
